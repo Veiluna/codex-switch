@@ -1,12 +1,14 @@
 # Codex 账号切换器
 
-在 Windows 上用桌面窗口或 cmd 管理本机 Codex 账号。当前登录始终置顶，选择另一行可以先核对邮箱、账号 ID、套餐和额度快照，再决定是否切换。
+在 Windows 上用桌面窗口或 cmd 管理本机 Codex 账号。左栏置顶当前登录，右栏显示所选账号。单击列表或用方向键浏览时，可以先核对邮箱、账号 ID、套餐和额度快照。
 
-![账号详情示例，侧栏提供检查更新入口，右侧显示额度和重置倒计时](docs/design/v046-details.png)
+![桌面端示例，左栏选中账号，右栏显示身份、上次离开时的额度和切换操作](docs/design/desktop-layout.png)
+
+图中为当前源码构建的[双栏界面](docs/design/desktop-layout.md)，使用虚构账号。左栏标有“当前登录”的账号仍在使用，浅蓝色选中行对应右侧详情。额度条表示上次离开时记录的剩余比例，实际用量可能已经变化。
 
 ## 下载与安装
 
-从 [GitHub 最新发布页](https://github.com/Veiluna/codex-switch/releases/latest) 下载 Windows x64 安装程序。v0.4.7 的文件名为 `CodexSwitch-Setup-0.4.7-x64.exe`。
+从 [GitHub 最新发布页](https://github.com/Veiluna/codex-switch/releases/latest) 下载 Windows x64 安装程序。v0.4.8 的文件名为 `CodexSwitch-Setup-0.4.8-x64.exe`。
 
 双击安装器，点击“安装位置”旁的“浏览…”选择文件夹，也可直接输入本地绝对路径。程序会安装在框中显示的目录。已有安装改选目录时，界面会提示迁移，点击“安装”后才生效。
 
@@ -27,7 +29,7 @@
 在下载目录的 cmd 中只安装 CLI 并等待安装完成：
 
 ```cmd
-start "" /wait ".\CodexSwitch-Setup-0.4.7-x64.exe" install --quiet --components cli
+start "" /wait ".\CodexSwitch-Setup-0.4.8-x64.exe" install --quiet --components cli
 echo %ERRORLEVEL%
 ```
 
@@ -41,7 +43,8 @@ echo %ERRORLEVEL%
 
 1. 在 Codex 中正常登录。回到切换器，点击搜索框右侧的刷新箭头，查看当前登录身份。
 2. 点击 **保存当前登录**。默认名称为邮箱，也可以自行命名。再次保存可验证为同一身份的账号时更新已有存档。工具兼容已有的 `<名称>_auth.json` 和 `<名称>.json`。
-3. 在列表中选择目标，在右侧核对详情后点击 **切换到此账号**。蓝色标记指示当前登录，所选行决定右侧显示的详情。要移除本地存档，选择 **删除账号** 并核对名称。
+3. 选中目标账号，核对右侧的名称和身份。长邮箱或账号 ID 可通过右上角的 **查看完整详情** 阅读和复制。
+4. 确认目标后，点击右下角的 **切换到此账号**。要移除本地存档，点击操作区左侧的 **删除账号** 并核对名称。
 
 在桌面端点击最小化会将窗口收进 Windows 通知区域。双击托盘图标，或右键选择“打开 Codex Switch”，即可恢复原窗口。关闭窗口或从托盘菜单选择“退出”会结束程序。
 

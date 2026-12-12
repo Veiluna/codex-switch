@@ -111,6 +111,30 @@ namespace CodexSwitch
             Check(size.Width<=risk.Width-1 && size.Height<=risk.Height && buttonOrigin.Y>=riskOrigin.Y+risk.Height && buttonOrigin.Y-riskOrigin.Y-risk.Height<=button.Height,"切换风险提示被裁切或离开了切换按钮");
             Check(button.AccessibleDescription==risk.Text && form.AccountList.AccessibleDescription.Contains(risk.Text),"切换风险提示不能通过键盘入口读取");
         }
+        private static Rectangle ScreenBounds(Control control)
+        { return control.RectangleToScreen(control.ClientRectangle); }
+        private static void CheckAccountLayout(MainForm form)
+        {
+            var heading=ScreenBounds(form.DetailName);
+            var link=ScreenBounds(form.Controls.Find("ViewFullDetailsButton",true)[0]);
+            var remove=ScreenBounds(form.Controls.Find("DeleteButton",true)[0]);
+            var activate=ScreenBounds(form.Controls.Find("SwitchButton",true)[0]);
+            var sidebar=ScreenBounds(form.AccountList);
+            Check(heading.Right<=link.Left && link.Top>=heading.Top && link.Bottom<=heading.Bottom,
+                "完整详情入口应与所选账号标题并排");
+            Check(remove.Right+activate.Width<=activate.Left && remove.Top==activate.Top && remove.Left==heading.Left,
+                "删除应与右侧切换操作拉开距离，并对齐左侧正文");
+            var hint=form.Controls.Find("SwitchShortcutLabel",true);
+            Check(hint.Length==1 && hint[0].Visible && hint[0].Text.Contains("列表") && hint[0].Text.Contains("Enter")
+                && ScreenBounds(hint[0]).Right<=activate.Left,"需显示列表切换快捷键且不遮挡主按钮");
+            var count=ScreenBounds(form.Controls.Find("CountLabel",true)[0]);
+            var current=ScreenBounds(form.Controls.Find("CurrentLoginLabel",true)[0]);
+            Check(count.Top==current.Top && !count.IntersectsWith(current) && count.Bottom<=sidebar.Top &&
+                ScreenBounds(form.SearchInput).Bottom<=count.Top,"搜索、账号计数和登录状态应紧凑排列在列表上方");
+            Check(ScreenBounds(form).Contains(activate) && ScreenBounds(form).Contains(link) &&
+                ScreenBounds(form).Contains(ScreenBounds(form.Controls.Find("SaveButton",true)[0])),
+                "主操作或保存按钮未完整显示");
+        }
         private static void RunSwitchApprovalTests()
         {
             var target=Entry("approval-target",false,true);
@@ -118,8 +142,10 @@ namespace CodexSwitch
             using(var form=AccountsForm(fake))
             {
                 form.Show(); Application.DoEvents(); form.SelectEntry(target.Name);
+                CheckAccountLayout(form);
                 CheckSwitchRisk(form);
                 form.Size=form.MinimumSize; form.PerformLayout(); Application.DoEvents();
+                CheckAccountLayout(form);
                 CheckSwitchRisk(form);
                 CheckApprovals(form,fake,new[]{"Close","Close"},new[]{true,false});
                 CheckApprovals(form,fake,new[]{"Force","Close"},new[]{false,false});
@@ -165,6 +191,63 @@ namespace CodexSwitch
                     PumpUntil(delegate { return fake.ApprovalResults!=null; });
                     Check(!fake.ApprovalResults[0] && !fake.ApprovalResults[1],"窗体销毁后仍放行了关闭操作");
                 }
+            }
+        }
+        private static void CheckQuotaBar(MainForm form,string label,double? expected)
+        {
+            var controls=form.Controls.Find("QuotaBars",true);
+            Check(controls.Length==1 && controls[0].Visible,"有观测比例时应显示额度条");
+            var bars=controls[0];
+            int offset=form.QuotaText.Text.IndexOf(label,StringComparison.Ordinal);
+            Check(offset>=0,"缺少对应的可复制额度行 "+label);
+            int y=form.QuotaText.GetPositionFromCharIndex(offset).Y+form.QuotaText.Font.Height*3/4+
+                ScreenBounds(form.QuotaText).Top-ScreenBounds(bars).Top;
+            Check(y>=0 && y<bars.Height,"额度条未与摘要对齐");
+            using(var pixels=new Bitmap(bars.Width,bars.Height))
+            {
+                bars.DrawToBitmap(pixels,bars.ClientRectangle);
+                int track=0,fill=0;
+                for(int x=0;x<bars.Width;x++)
+                {
+                    int color=pixels.GetPixel(x,y).ToArgb();
+                    if(color!=NativeStyle.Surface.ToArgb()) track++;
+                    if(color==NativeStyle.Primary.ToArgb()) fill++;
+                }
+                if(expected.HasValue)
+                    Check(track>=120 && Math.Abs(fill-track*expected.Value/100)<=4,"额度条应按上次剩余比例绘制 "+label+" "+fill+"/"+track);
+                else Check(track==0,"未知比例不得绘制成 0% "+label);
+            }
+        }
+        private static void RunQuotaBarTests()
+        {
+            var now=DateTimeOffset.UtcNow;
+            var account=Entry("额度演示",false,true);
+            account.CapturedAtUtc=now.AddMinutes(-10);
+            var week=new QuotaWindow { LimitWindowSeconds=604800,UsedPercent=27.5,ResetAtUtc=now.AddDays(1) };
+            var shortWindow=new QuotaWindow { LimitWindowSeconds=18000,UsedPercent=100,ResetAtUtc=now.AddMinutes(1),Exhausted=true };
+            account.Windows=new[]{shortWindow,week,new QuotaWindow { Label="其他窗口" }};
+            using(var form=AccountsForm(new FakeService { Entries=new[]{account,Entry("新账号",false,true)} }))
+            {
+                form.Show(); Application.DoEvents();
+                CheckQuotaBar(form,"周额度",72.5);
+                CheckQuotaBar(form,"5 小时额度",0);
+                CheckQuotaBar(form,"其他窗口",null);
+                form.UpdateReminders(now.AddMinutes(2));
+                CheckQuotaBar(form,"5 小时额度",0);
+                Check(form.QuotaText.Text.Contains("已到点") && form.QuotaText.Text.Contains("剩余 0%"),"到点不应伪造恢复");
+                account.SnapshotFailure="最近更新失败，保留上次记录。"; shortWindow.ResetAtUtc=now.AddMinutes(-1);
+                account.QuotaSummary="Credits 余额：未知"; form.RefreshAccounts(account.Name);
+                string artifact=Environment.GetEnvironmentVariable("CODEX_SWITCH_UI_ARTIFACT");
+                if(!String.IsNullOrEmpty(artifact)) Capture(form,ArtifactPath(artifact,"-mixed"));
+                var bars=form.Controls.Find("QuotaBars",true)[0];
+                form.SelectEntry("新账号");
+                Check(!bars.Visible && !form.QuotaText.Text.Contains("周额度"),"切换到无快照账号后残留额度");
+                form.SelectEntry(account.Name);
+                form.SearchBox.Text="没有这样的账号";
+                Check(!bars.Visible && form.FullDetailsText.Contains("搜索") && !form.QuotaText.Text.Contains("周额度"),"筛选为空后未清除额度与提示");
+                form.SearchBox.Clear();
+                week.UsedPercent=shortWindow.UsedPercent=null; form.RefreshAccounts(account.Name);
+                Check(!bars.Visible && form.QuotaText.Text.Contains("剩余 未知"),"缺少读数不能画成真实零值");
             }
         }
         private static VerifiedInstaller FakeInstaller(bool executable=false)
@@ -493,6 +576,7 @@ namespace CodexSwitch
                 if(args.Length!=0) return InstallerFixture(args);
                 Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
                 Control.CheckForIllegalCrossThreadCalls = true;
+                RunQuotaBarTests();
                 RunHandoffTests();
                 RunSwitchApprovalTests();
                 RunUpdateTests();
@@ -516,6 +600,22 @@ namespace CodexSwitch
                     Check(minuteChanges==0,"分钟显示未变化时不得重写额度摘要");
                     minuteForm.UpdateReminders(quotaNow.AddMinutes(1));
                     Check(minuteChanges==1 && minuteForm.QuotaText.Text.Contains("01天02小时29分钟") && minuteForm.QuotaText.SelectedText==selection && minuteForm.QuotaText.Focused,"分钟倒计时未局部更新或破坏正文复制选区与焦点");
+                    minuteForm.Size=minuteForm.MinimumSize; minuteForm.PerformLayout(); Application.DoEvents();
+                    for(int first=0;first<2;first++)
+                    {
+                        timed.Windows[first].ResetAtUtc=quotaNow.AddMinutes(1);
+                        timed.Windows[1-first].ResetAtUtc=quotaNow.AddHours(3);
+                        minuteForm.UpdateReminders(quotaNow);
+                        string copied=first==0?"周额度：剩余 72%":"36%";
+                        int offset=minuteForm.QuotaText.Text.IndexOf(copied,StringComparison.Ordinal);
+                        Check(offset>=0,"到点前未展示目标文字 "+copied);
+                        minuteForm.QuotaText.Select(offset,copied.Length);
+                        minuteForm.UpdateReminders(quotaNow.AddMinutes(1));
+                        Check(minuteForm.QuotaText.Focused && minuteForm.QuotaText.SelectedText==copied,
+                            "另一个窗口到点后复制选区偏移 "+copied+" / "+minuteForm.QuotaText.SelectedText);
+                        Check(minuteForm.QuotaText.Text.Contains("已到点") && minuteForm.QuotaText.Text.Contains("Credits 余额：12.50") &&
+                            minuteForm.QuotaText.Text.Contains("02小时59分钟"),"最小窗口到点后应同时保留余额、到点提示和另一行倒计时");
+                    }
                     minuteForm.UpdateReminders(quotaNow.AddHours(200));
                     Check(minuteForm.QuotaText.Text.Contains("00天00小时00分钟") && minuteForm.QuotaText.Text.Contains("已到点"),"倒计时到点必须展示00天00小时00分钟和时间提醒");
                     minuteForm.Close(); Application.DoEvents();
@@ -676,6 +776,8 @@ namespace CodexSwitch
                     Check(!form.QuotaText.Text.EndsWith("…") && form.QuotaText.Text.Contains("剩余 36%") && form.QuotaText.Text.Contains("剩余 72%") && form.QuotaText.Text.Contains("Credits 余额：12.50") && form.QuotaText.Text.Contains("周额度：") && identityPreview.Text.Replace("\r","")==identityPreview.CompleteText.Replace("\r",""),"最小窗口普通账号、真实格式余额或第二次重置不可直读");
                     form.SelectEntry("alpha");
                     CheckFullyVisible((RichTextBox)form.Controls.Find("AccountDetails",true)[0],"最小窗口当前账号身份行被裁切");
+                    Check(identityPreview.Text.Contains(current.AccountId) && identityPreview.Text.Contains("当前登录") && !identityPreview.Text.EndsWith("…"),
+                        "当前登录的身份提示不能挤掉账号 ID");
                     form.SelectEntry("beta");
                     foreach(int clientHeight in new[]{659,660,680})
                     {
@@ -691,6 +793,7 @@ namespace CodexSwitch
                     Check(form.FullDetailsText.Contains("周额度：") && form.FullDetailsText.Contains("Credits 无限额") && form.FullDetailsText.Contains("剩余比例按"),"完整详情丢失摘要之外的原始字段或重置语义");
                     beta.QuotaText=normalQuota; beta.SnapshotFailure=null; beta.QuotaSummary="Credits 余额：12.50"; beta.Windows[1].UsedPercent=64; form.RefreshAccounts("beta");
                     form.Size=form.MinimumSize; form.PerformLayout(); Application.DoEvents();
+                    CheckAccountLayout(form);
                     using(var shortDialog=new FullDetailsDialog("短详情"))
                     {
                         shortDialog.Show(form); Application.DoEvents();
@@ -700,15 +803,26 @@ namespace CodexSwitch
                     }
                     var expanded=Entry(new string('长',96),false,true); expanded.Email=new string('e',300)+"@example.invalid";
                     expanded.AccountId=new string('i',260); expanded.QuotaText=new string('额',500);
+                    expanded.LoginType=new string('类',120); expanded.Plan=new string('套',160);
                     expanded.Windows=new QuotaWindow[30];
                     for(int index=0;index<expanded.Windows.Length;index++) expanded.Windows[index]=new QuotaWindow { Label="测试窗口 "+index,ResetAtUtc=DateTimeOffset.UtcNow.AddHours(index+1) };
                     string artifact=Environment.GetEnvironmentVariable("CODEX_SWITCH_UI_ARTIFACT");
                     if(!String.IsNullOrEmpty(artifact))
                     {
+                        current.Name="个人账号"; current.Email="personal@example.invalid"; current.LoginType="ChatGPT"; current.Plan="Plus";
+                        beta.Name="课题研究"; var team=Entry("项目协作",false,true); team.Email="team@example.invalid";
+                        fake.Entries=new[]{current,beta,team}; form.RefreshAccounts(current.Name);
+                        form.AccountList.Focus(); Capture(form,ArtifactPath(artifact,"-current"));
+                        fake.Entries=new CatalogEntry[0]; form.RefreshAccounts(null); Capture(form,ArtifactPath(artifact,"-empty"));
+                        fake.Entries=new[]{current,beta,team}; form.RefreshAccounts(beta.Name);
                         form.AccountList.Focus(); Capture(form,ArtifactPath(artifact,"-minimum"));
                         form.ClientSize=new Size(980,660); Capture(form,artifact);
+                        beta.Name="beta";
                     }
                     fake.Entries=new[]{current,expanded}; form.RefreshAccounts(expanded.Name);
+                    Check(identityPreview.Text.Contains("登录类型") && identityPreview.Text.Contains("套餐") &&
+                        identityPreview.Text.Contains("账号 ID") && form.FullDetailsText.Contains(expanded.Plan) &&
+                        form.FullDetailsText.Contains(expanded.LoginType),"长身份字段不得挤走其他栏目或丢失完整内容");
                     Check(form.DetailName.CompleteText==expanded.Name && form.DetailName.Text.Length>1 && form.DetailName.Text.EndsWith("…"),"长名称未用完整行摘要或丢失原文："+form.DetailName.Text+", size="+form.DetailName.ClientSize+", first="+form.DetailName.GetPositionFromCharIndex(0));
                     CheckFullyVisible(form.DetailName,"长名称摘要仍露出半行");
                     CheckFullyVisible(form.QuotaText,"长额度摘要仍露出半行");
