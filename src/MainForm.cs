@@ -50,6 +50,24 @@ namespace CodexSwitch
             update(button, EventArgs.Empty);
             return button;
         }
+        internal static Button TextButton(string name,string text,Color background,Color foreground)
+        {
+            var button=new Button { Name=name, Text=text, AccessibleName=text, AutoSize=true,
+                AutoSizeMode=AutoSizeMode.GrowAndShrink, MinimumSize=new Size(0,32), Anchor=AnchorStyles.Right,
+                Margin=Padding.Empty, BackColor=background, ForeColor=foreground };
+            if(SystemInformation.HighContrast) button.FlatStyle=FlatStyle.System;
+            else
+            {
+                button.FlatStyle=FlatStyle.Flat;
+                button.FlatAppearance.BorderSize=0;
+                button.FlatAppearance.BorderColor=Primary;
+                button.FlatAppearance.MouseOverBackColor=Color.FromArgb(228,233,245);
+                button.FlatAppearance.MouseDownBackColor=Color.FromArgb(217,225,240);
+                button.GotFocus+=delegate { button.FlatAppearance.BorderSize=1; };
+                button.LostFocus+=delegate { button.FlatAppearance.BorderSize=0; };
+            }
+            return button;
+        }
         internal static RichTextBox ReadOnlyText(string name)
         {
             // RichEdit owns scrollbar visibility. Changing TextBox.ScrollBars during handle creation
@@ -356,16 +374,20 @@ namespace CodexSwitch
             Icon=applicationIcon;
             ClientSize=new Size(980,660); MinimumSize=new Size(940,650); Font=new Font("Microsoft YaHei UI",10);
             ForeColor=NativeStyle.Ink; BackColor=NativeStyle.Surface; AutoScaleMode=AutoScaleMode.Font;
-            var layout=new TableLayoutPanel { Dock=DockStyle.Fill, ColumnCount=2, RowCount=1, Margin=Padding.Empty };
+            var layout=new TableLayoutPanel { Dock=DockStyle.Fill, ColumnCount=2, RowCount=2, Margin=Padding.Empty, BackColor=NativeStyle.Separator };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,304)); layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute,57));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent,100)); Controls.Add(layout);
-            var sidebar=new TableLayoutPanel { Dock=DockStyle.Fill, ColumnCount=1, RowCount=7, BackColor=NativeStyle.Sidebar, Padding=new Padding(20,24,20,24), Margin=Padding.Empty };
-            sidebar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
-            sidebar.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            foreach(int height in new[]{24,42,46}) sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute,height));
-            sidebar.RowStyles.Add(new RowStyle(SizeType.Percent,100)); sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute,14)); sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute,44));
             updates=new UpdatePanel(checkUpdates,download,handoff,SetBusy);
-            sidebar.Controls.Add(updates,0,0);
+            layout.Controls.Add(updates,0,0); layout.SetColumnSpan(updates,2);
+            var sidebar=new TableLayoutPanel { Dock=DockStyle.Fill, ColumnCount=1, RowCount=5, BackColor=NativeStyle.Sidebar, Padding=new Padding(20,16,20,16), Margin=Padding.Empty };
+            sidebar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+            foreach(int height in new[]{48,24,42,40}) sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute,height));
+            sidebar.RowStyles.Add(new RowStyle(SizeType.Percent,100));
+            var accounts=SplitRow(); accounts.Margin=new Padding(0,0,0,10);
+            var accountsTitle=NativeStyle.Label("账号",14,true); accountsTitle.Name="AccountsLabel"; accountsTitle.TextAlign=ContentAlignment.MiddleLeft;
+            saveButton=NativeStyle.TextButton("SaveButton","保存当前登录",NativeStyle.Sidebar,NativeStyle.Primary);
+            accounts.Controls.Add(accountsTitle,0,0); accounts.Controls.Add(saveButton,1,0); sidebar.Controls.Add(accounts,0,0);
             sidebar.Controls.Add(NativeStyle.Label("搜索名称或邮箱",9,false),0,1);
             SearchBox=new TextBox { Name="SearchBox", AccessibleName="搜索账号名称或邮箱", TabIndex=0 };
             SearchInput=new InputFrame(SearchBox); SearchInput.Height=40; SearchInput.Margin=Padding.Empty;
@@ -381,24 +403,23 @@ namespace CodexSwitch
             AccountList=new ListBox { Name="AccountList", AccessibleName="账号列表，当前登录始终置顶", Dock=DockStyle.Fill, Margin=Padding.Empty, BorderStyle=BorderStyle.None,
                 BackColor=NativeStyle.Sidebar, ForeColor=NativeStyle.Ink, DrawMode=DrawMode.OwnerDrawFixed, ItemHeight=68, IntegralHeight=false, TabIndex=2 };
             AccountList.DrawItem+=DrawAccount; sidebar.Controls.Add(AccountList,0,4);
-            saveButton=NativeStyle.Button("SaveButton","保存当前登录",false); saveButton.Dock=DockStyle.Fill; saveButton.Margin=Padding.Empty; sidebar.Controls.Add(saveButton,0,6);
-            layout.Controls.Add(sidebar,0,0);
-            layout.BackColor=NativeStyle.Separator;
-            var detail=new TableLayoutPanel { Dock=DockStyle.Fill, ColumnCount=1, RowCount=9, BackColor=NativeStyle.Surface, Margin=new Padding(1,0,0,0), Padding=new Padding(34,26,34,24) };
+            layout.Controls.Add(sidebar,0,1);
+            var detail=new TableLayoutPanel { Dock=DockStyle.Fill, ColumnCount=1, RowCount=9, BackColor=NativeStyle.Surface, Margin=new Padding(1,0,0,0), Padding=new Padding(32,16,32,16) };
             detail.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
-            foreach(int height in new[]{54,148,20,36}) detail.RowStyles.Add(new RowStyle(SizeType.Absolute,height));
+            foreach(int height in new[]{48,136,14,30}) detail.RowStyles.Add(new RowStyle(SizeType.Absolute,height));
             detail.RowStyles.Add(new RowStyle(SizeType.Percent,100));
-            foreach(int height in new[]{40,16,40,44}) detail.RowStyles.Add(new RowStyle(SizeType.Absolute,height));
+            foreach(int height in new[]{32,10,38,44}) detail.RowStyles.Add(new RowStyle(SizeType.Absolute,height));
             var header=SplitRow();
             DetailName=new DetailPreview("DetailNameLabel"); DetailName.AccessibleName="正在查看的账号名称，可查看完整详情";
             DetailName.Font=new Font("Microsoft YaHei UI",22,FontStyle.Bold); DetailName.ForeColor=NativeStyle.Ink;
-            DetailName.Margin=new Padding(0,0,18,10); header.Controls.Add(DetailName,0,0);
+            DetailName.Margin=new Padding(0,0,18,4); header.Controls.Add(DetailName,0,0);
             complete=new LinkLabel { Name="ViewFullDetailsButton", Text="查看完整详情", AccessibleName="查看完整详情，可选择并复制全部内容",
                 AutoSize=true, Anchor=AnchorStyles.Right, Margin=new Padding(0,0,0,14), TabStop=true, TabIndex=6,
                 LinkBehavior=LinkBehavior.HoverUnderline, LinkColor=NativeStyle.Primary, ActiveLinkColor=NativeStyle.Primary };
             complete.LinkClicked+=delegate { using(var dialog=new FullDetailsDialog(FullDetailsText)) dialog.ShowDialog(this); };
             header.Controls.Add(complete,1,0); detail.Controls.Add(header,0,0);
             basicDetails=new DetailPreview("AccountDetails"); basicDetails.AccessibleName="账号身份信息，可查看完整详情";
+            basicDetails.Margin=new Padding(0,2,0,4);
             basicDetails.ForeColor=NativeStyle.Ink; basicDetails.TabStops=new[]{90,264,316,416}; detail.Controls.Add(basicDetails,0,1);
             detail.Controls.Add(Divider(),0,2);
             detail.Controls.Add(DetailLabel.Create("上次离开时的额度",12,true),0,3);
@@ -415,13 +436,14 @@ namespace CodexSwitch
             switchButton.Margin=Padding.Empty; switchButton.Font=new Font(Font,FontStyle.Bold);
             switchButton.AccessibleDescription=switchRisk.Text;
             AccountList.AccessibleDescription="按 Enter 切换到所选账号。"+switchRisk.Text;
-            deleteButton=NativeStyle.Button("DeleteButton","删除账号",false); deleteButton.Size=new Size(100,44); deleteButton.Margin=Padding.Empty;
+            deleteButton=NativeStyle.TextButton("DeleteButton","删除账号",NativeStyle.Surface,NativeStyle.Error);
+            deleteButton.Anchor=AnchorStyles.Left; deleteButton.MinimumSize=new Size(80,44);
             var auxiliary=SplitRow();
             shortcut=NativeStyle.Label("在列表按 Enter 切换",9,false); shortcut.Name="SwitchShortcutLabel"; shortcut.Margin=new Padding(0,0,16,0);
             shortcut.TextAlign=ContentAlignment.MiddleRight; shortcut.AutoSize=true;
             auxiliary.Controls.Add(deleteButton,0,0); auxiliary.Controls.Add(shortcut,1,0);
             actions.Controls.Add(auxiliary,0,0); actions.Controls.Add(switchButton,1,0); detail.Controls.Add(actions,0,8);
-            layout.Controls.Add(detail,1,0);
+            layout.Controls.Add(detail,1,1);
             SearchBox.TextChanged+=delegate { if(!loading) RenderAccounts(null); };
             AccountList.SelectedIndexChanged+=delegate { if(!loading) UpdateDetail(); };
             AccountList.KeyDown+=delegate(object sender,KeyEventArgs e) { if(e.KeyCode==Keys.Enter) { e.SuppressKeyPress=true; InvokeSelectedAccount(); } };

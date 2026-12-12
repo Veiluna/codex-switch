@@ -120,6 +120,11 @@ namespace CodexSwitch
             var remove=ScreenBounds(form.Controls.Find("DeleteButton",true)[0]);
             var activate=ScreenBounds(form.Controls.Find("SwitchButton",true)[0]);
             var sidebar=ScreenBounds(form.AccountList);
+            var save=ScreenBounds(form.Controls.Find("SaveButton",true)[0]);
+            Check(save.Bottom<=ScreenBounds(form.SearchInput).Top && save.Right==sidebar.Right &&
+                ScreenBounds(form).Bottom-sidebar.Bottom<40,"保存当前登录应在搜索框右上方，列表应延伸至侧栏底部");
+            var accounts=ScreenBounds(form.Controls.Find("AccountsLabel",true)[0]);
+            Check(accounts.Right<=save.Left && accounts.Top<save.Bottom && accounts.Bottom>save.Top,"账号标题与保存按钮应并排");
             Check(heading.Right<=link.Left && link.Top>=heading.Top && link.Bottom<=heading.Bottom,
                 "完整详情入口应与所选账号标题并排");
             Check(remove.Right+activate.Width<=activate.Left && remove.Top==activate.Top && remove.Left==heading.Left,
@@ -346,9 +351,32 @@ namespace CodexSwitch
                     File.Exists(path+".handed-off"),"重试时只有当前安装器可收到交接确认");
             }
         }
+        private static void CheckToolbar(MainForm form, Rectangle expectedList)
+        {
+            var brand=form.Controls.Find("BrandLabel",true)[0];
+            var check=form.Controls.Find("CheckUpdateButton",true)[0];
+            var bar=ScreenBounds(brand.Parent);
+            var client=ScreenBounds(form);
+            Check(bar.Left==client.Left && bar.Right==client.Right && bar.Top==client.Top && bar.Height<=64 &&
+                ScreenBounds(check).Left>ScreenBounds(form.DetailName).Left,"检查更新应位于固定的全宽顶栏右侧");
+            var version=form.Controls.Find("CurrentVersionLabel",true)[0];
+            Check(version.Visible && version.Text=="v"+ReleaseCheck.CurrentVersion && ScreenBounds(version).Left>=ScreenBounds(brand).Right &&
+                version.Width>=version.PreferredSize.Width,"顶栏品牌旁应显示运行中的版本");
+            var status=(Label)form.Controls.Find("UpdateStatus",true)[0];
+            if(status.Visible)
+                Check(!status.Text.Contains("\n") && !status.Text.Contains("\r") && !status.Text.Contains(ReleaseCheck.CurrentVersion) &&
+                    status.Width>=TextRenderer.MeasureText(status.Text,status.Font).Width && bar.Contains(ScreenBounds(status)),
+                    "检查结果应在顶栏完整显示一行且不重复当前版本");
+            Check(form.RectangleToClient(ScreenBounds(form.AccountList))==expectedList && form.AccountList.Height>=form.AccountList.ItemHeight*2,
+                "更新状态改变了账号列表位置或可用高度");
+        }
         private static void RunUpdateTests()
         {
-            const string downloadUrl="https://github.com/Veiluna/codex-switch/releases/download/v0.4.7/CodexSwitch-Setup-0.4.7-x64.exe";
+            string current=ReleaseCheck.CurrentVersion;
+            var installed=new Version(current);
+            var next=new Version(installed.Major,installed.Minor,installed.Build+1);
+            string fileName="CodexSwitch-Setup-"+next+"-x64.exe";
+            string downloadUrl="https://github.com/Veiluna/codex-switch/releases/download/v"+next+"/"+fileName;
             var fake=new FakeService { Entries=new[]{Entry("update-current",true,true),Entry("update-target",false,true)} };
             using(var started=new ManualResetEvent(false))
             using(var release=new ManualResetEvent(false))
@@ -365,13 +393,13 @@ namespace CodexSwitch
                         started.Set();
                         release.WaitOne(6000);
                     }
-                    if(request==2) return new ReleaseCheckResult(ReleaseCheckStatus.UpToDate,"0.4.6","0.4.6",null,null);
-                    if(request==3) return new ReleaseCheckResult(ReleaseCheckStatus.Error,"0.4.6",null,null,"暂时无法连接更新服务，请稍后重试。");
+                    if(request==2 || request==9) return new ReleaseCheckResult(ReleaseCheckStatus.UpToDate,current,current,null,null);
+                    if(request==3) return new ReleaseCheckResult(ReleaseCheckStatus.Error,current,null,null,"暂时无法连接更新服务，请稍后重试。");
                     if(request==4) throw new Exception("synthetic-sensitive-error");
                     if(request==6) return null;
-                    if(request==8) return new ReleaseCheckResult(ReleaseCheckStatus.UpdateAvailable,"0.4.6","0.4.7",downloadUrl,null);
-                    return new ReleaseCheckResult(ReleaseCheckStatus.UpdateAvailable,"0.4.6","0.4.7",downloadUrl,null,
-                        new ReleaseArtifact(new Version(0,4,7),"CodexSwitch-Setup-0.4.7-x64.exe",downloadUrl,100,"sha256:"+new string('a',64)));
+                    if(request==8) return new ReleaseCheckResult(ReleaseCheckStatus.UpdateAvailable,current,next.ToString(),downloadUrl,null);
+                    return new ReleaseCheckResult(ReleaseCheckStatus.UpdateAvailable,current,next.ToString(),downloadUrl,null,
+                        new ReleaseArtifact(next,fileName,downloadUrl,100,"sha256:"+new string('a',64)));
                 };
                 Func<ReleaseArtifact,Action<long,long>,CancellationToken,VerifiedInstaller> download=delegate(ReleaseArtifact asset,Action<long,long> progress,CancellationToken token) {
                     backgroundDownload=Thread.CurrentThread.ManagedThreadId!=uiThread && asset.DownloadUrl==downloadUrl;
@@ -410,6 +438,14 @@ namespace CodexSwitch
                     Check(checkButton.Parent==brand.Parent && checkButton.Left>=brand.Right && brand.Width>=brand.PreferredWidth,"检查更新应在品牌行右侧且不截断品牌标题");
                     form.SearchBox.Text="update"; form.SelectEntry("update-target");
                     form.RefreshButton.PerformClick(); RaiseActivated(form);
+                    var defaultSize=form.Size;
+                    var defaultList=form.RectangleToClient(ScreenBounds(form.AccountList));
+                    CheckToolbar(form,defaultList);
+                    var dismiss=(Button)form.Controls.Find("DismissUpdateButton",true)[0];
+                    var checkBounds=checkButton.Bounds;
+                    form.Size=form.MinimumSize; Application.DoEvents();
+                    var minimumList=form.RectangleToClient(ScreenBounds(form.AccountList));
+                    form.Size=defaultSize; Application.DoEvents();
                     Check(checkCount==0 && downloads==0 && !status.Visible && !downloadButton.Visible && !cancelButton.Visible,"启动、刷新账号或激活窗口不得自动检查更新");
                     string accountStatus=form.StatusText;
                     int reads=fake.ListCount;
@@ -422,6 +458,8 @@ namespace CodexSwitch
                         checkButton.PerformClick();
                         Check(checkCount==1 && !checkButton.Enabled && status.Text.Contains("正在检查") && !downloadButton.Visible,"等待期间应显示进度并拒绝重复检查");
                         Check(form.SearchBox.Enabled && form.RefreshButton.Enabled && !form.OperationBusy,"更新检查影响了账号操作");
+                        CheckToolbar(form,defaultList);
+                        Check(!dismiss.Visible,"检查期间不应有收起入口");
                         form.WindowState=FormWindowState.Minimized; Application.DoEvents();
                         release.Set();
                         Check(checkThread.Join(6000),"更新检查线程没有结束");
@@ -429,62 +467,102 @@ namespace CodexSwitch
                         Check(!form.Visible && form.TrayIcon.Visible && downloads==0,"完成更新检查不应恢复托盘窗口或开始下载");
                         form.TrayIcon.ContextMenuStrip.Items[0].PerformClick(); Application.DoEvents();
                         Check(checkButton.Enabled && downloadButton.Visible && downloadButton.Text=="立即更新" && downloadButton.AccessibleName=="立即更新" &&
-                            status.Text.Contains("当前版本 0.4.6") && status.Text.Contains("最新版本 0.4.7"),"发现更新应显示两个版本和独立下载按钮");
+                            status.Text.Contains("v"+next) && dismiss.Visible && dismiss.TabStop &&
+                            checkButton.Bounds==checkBounds && !checkBounds.IntersectsWith(downloadButton.Bounds),
+                            "发现新版应显示目标版本、收起和独立下载入口，避免在检查按钮原位误点更新");
+                        CheckToolbar(form,defaultList);
                         Check(form.StatusText==accountStatus && form.SearchBox.Text=="update" && Object.ReferenceEquals(selected,form.SelectedEntry) && fake.ListCount==reads,
                             "更新检查或托盘往返改变了账号选择、搜索、操作状态或读取次数");
                         form.Size=form.MinimumSize; form.PerformLayout(); Application.DoEvents();
-                        var currentLogin=(Label)form.Controls.Find("CurrentLoginLabel",true)[0];
-                        Check(status.Height>=status.GetPreferredSize(new Size(status.Width,0)).Height &&
-                            status.PointToScreen(Point.Empty).Y+status.Height<=downloadButton.PointToScreen(Point.Empty).Y &&
-                            downloadButton.PointToScreen(Point.Empty).Y+downloadButton.Height<=currentLogin.PointToScreen(Point.Empty).Y &&
-                            form.AccountList.Height>=form.AccountList.ItemHeight*2,"最小窗口应完整显示更新状态、下载按钮和账号列表");
+                        CheckToolbar(form,minimumList);
+                        Check(ScreenBounds(status).Right<=ScreenBounds(downloadButton).Left &&
+                            ScreenBounds(brand.Parent).Contains(ScreenBounds(downloadButton)) &&
+                            ScreenBounds(brand.Parent).Contains(ScreenBounds(dismiss)),"最小窗口应完整显示更新提示、下载及收起按钮");
                         string artifact=Environment.GetEnvironmentVariable("CODEX_SWITCH_UI_ARTIFACT");
                         if(!String.IsNullOrEmpty(artifact)) Capture(form,ArtifactPath(artifact,"-update"));
                         fake.DelaySwitch=true; form.InvokeSelectedAccount();
                         downloadButton.PerformClick();
                         Check(!downloadButton.Enabled && downloads==0,"账号切换期间不得更新");
                         fake.Release.Set(); PumpUntil(delegate { return !form.OperationBusy; });
+                        var updateBounds=ScreenBounds(downloadButton);
+                        var minimumCheck=ScreenBounds(checkButton);
                         downloadButton.PerformClick(); downloadButton.PerformClick(); checkButton.PerformClick();
                         PumpUntil(delegate { return status.Text.Contains("42%"); });
                         form.InvokeSelectedAccount(); form.DeleteSelectedAccount();
-                        Check(backgroundDownload && downloads==1 && checkCount==1 && cancelButton.Visible && form.OperationBusy &&
+                        CheckToolbar(form,minimumList);
+                        Check(backgroundDownload && downloads==1 && checkCount==1 && cancelButton.Visible && !dismiss.Visible && form.OperationBusy &&
                             !form.RefreshButton.Enabled && !form.AccountList.Enabled && !form.Controls.Find("SaveButton",true)[0].Enabled &&
                             fake.SwitchCount==1 && fake.DeleteCount==0,"下载期间必须阻止重复更新、切换及其他账号操作");
+                        var cancelBounds=ScreenBounds(cancelButton);
+                        Check(!cancelBounds.IntersectsWith(updateBounds) && !cancelBounds.IntersectsWith(minimumCheck) &&
+                            ScreenBounds(checkButton)==minimumCheck && !checkButton.Enabled,
+                            "下载期间取消入口不能占用立即更新或检查更新的位置，检查按钮应原位禁用");
                         if(!String.IsNullOrEmpty(artifact)) Capture(form,ArtifactPath(artifact,"-downloading"));
                         cancelButton.PerformClick();
                         PumpUntil(delegate { return !form.OperationBusy; });
                         Check(cancelled && handoffs==0 && installerPath!=null && !File.Exists(installerPath) && status.Text.Contains("已取消") &&
-                            downloadButton.Visible && form.RefreshButton.Enabled,"取消后迟到的下载结果不得启动安装器或保留文件");
+                            downloadButton.Visible && dismiss.Visible && form.RefreshButton.Enabled,"取消后迟到的下载结果不得启动安装器或保留文件");
+                        Check(!cancelBounds.IntersectsWith(ScreenBounds(downloadButton)) && ScreenBounds(downloadButton)==updateBounds &&
+                            ScreenBounds(checkButton)==minimumCheck && checkButton.Enabled,
+                            "取消后重试和检查入口应恢复原位，不能因连点取消而重新下载");
                         downloadButton.PerformClick(); PumpUntil(delegate { return !form.OperationBusy; });
-                        Check(handoffs==0 && status.Text.Contains("重试") && status.Text.Contains("当前版本 0.4.6") &&
+                        Check(handoffs==0 && status.Text.Contains("重试") && status.Text.Contains("v"+next) && dismiss.Visible &&
                             !status.Text.Contains("synthetic") && downloadButton.Visible,"下载失败应隐藏异常细节并恢复重试");
                         release.Reset(); downloadButton.PerformClick();
                         PumpUntil(delegate { return status.Text.Contains("校验"); });
-                        Check(handoffs==0 && form.OperationBusy,"校验完成前不得启动安装器");
+                        Check(handoffs==0 && form.OperationBusy && !dismiss.Visible,"校验完成前不得收起或启动安装器");
                         release.Set(); PumpUntil(delegate { return !form.OperationBusy; });
                         Check(handoffs==1 && backgroundLaunch && wasLocked && !File.Exists(installerPath) && !form.IsDisposed &&
                             status.Text.Contains("重试") && !status.Text.Contains("synthetic") && downloadButton.Visible,"握手失败必须保留旧窗口及重试入口");
 
+                        form.SearchBox.Focus(); form.SearchBox.Select(0,3);
+                        var searchBounds=ScreenBounds(form.SearchBox);
+                        var refreshBounds=ScreenBounds(form.RefreshButton);
+                        selected=form.SelectedEntry;
+                        accountStatus=form.StatusText;
                         checkButton.PerformClick();
                         Check(!downloadButton.Visible,"再次检查应立即隐藏旧下载入口");
                         PumpUntil(delegate { return checkButton.Enabled; });
-                        Check(!downloadButton.Visible && status.Text.Contains("已是最新版本") && status.Text.Contains("最新版本 0.4.6"),
-                            "无更新应显示结果和最新版本");
+                        var elapsed=Stopwatch.StartNew();
+                        Check(!downloadButton.Visible && status.Visible && status.Text.Contains("已是最新版本"),"无更新应短暂显示检查结果");
+                        Check(ScreenBounds(form.SearchBox)==searchBounds && ScreenBounds(form.RefreshButton)==refreshBounds &&
+                            Object.ReferenceEquals(selected,form.SelectedEntry) && form.StatusText==accountStatus,
+                            "检查结果不应移动搜索框或刷新图标，也不应改变所选账号或操作提示");
+                        CheckToolbar(form,minimumList);
+                        if(!String.IsNullOrEmpty(artifact)) Capture(form,ArtifactPath(artifact,"-up-to-date"));
+                        PumpUntil(delegate { return !status.Visible; });
+                        Check(elapsed.ElapsedMilliseconds>=3000 && !dismiss.Visible && form.SearchBox.Focused &&
+                            form.SearchBox.SelectedText=="upd","最新提示应约 4 秒自行消失，保留搜索焦点和选区");
+                        Check(ScreenBounds(form.SearchBox)==searchBounds && ScreenBounds(form.RefreshButton)==refreshBounds &&
+                            Object.ReferenceEquals(selected,form.SelectedEntry) && form.StatusText==accountStatus,
+                            "自动收起不应移动搜索框或刷新图标，也不应改变所选账号或操作提示");
+                        CheckToolbar(form,minimumList);
                         checkButton.PerformClick(); PumpUntil(delegate { return checkButton.Enabled; });
-                        Check(!downloadButton.Visible && status.Text.Contains("当前版本 0.4.6") && status.Text.Contains("暂时无法连接更新服务"),"失败应显示净化错误并允许重试");
+                        Check(!downloadButton.Visible && dismiss.Visible && status.Text.Contains("暂时无法连接更新服务"),"失败应显示净化错误并允许重试");
+                        CheckToolbar(form,minimumList);
+                        if(!String.IsNullOrEmpty(artifact)) Capture(form,ArtifactPath(artifact,"-update-error"));
+                        dismiss.PerformClick();
+                        Check(!status.Visible && !dismiss.Visible && checkButton.Enabled,"收起失败提示后应可重新检查");
                         checkButton.PerformClick(); PumpUntil(delegate { return checkButton.Enabled; });
-                        string unexpectedError="无法检查更新，请稍后重试。"+Environment.NewLine+
-                            "当前版本 "+ReleaseCheck.CurrentVersion+Environment.NewLine+"最新版本 未知";
-                        Check(!downloadButton.Visible && status.Text==unexpectedError,"意外异常应显示可重试的通用错误、保留当前版本并将最新版本显示为未知");
+                        string unexpectedError="无法检查更新，请稍后重试。";
+                        Check(!downloadButton.Visible && status.Text==unexpectedError,"意外异常应保留当前版本且不臆造最新版本");
                         checkButton.PerformClick(); PumpUntil(delegate { return checkButton.Enabled; });
                         Check(checkCount==5 && downloadButton.Visible && downloads==3,"失败后的重试应恢复下载入口且不得自动开始下载");
+                        dismiss.PerformClick(); downloadButton.PerformClick();
+                        Check(!status.Visible && !downloadButton.Visible && !dismiss.Visible && downloads==3,"收起新版提示后不得误触旧下载");
                         checkButton.PerformClick(); PumpUntil(delegate { return checkButton.Enabled; });
                         Check(!downloadButton.Visible && status.Text==unexpectedError,"空结果应隐藏旧下载入口、显示可重试的通用错误并保留当前版本");
                         checkButton.PerformClick(); PumpUntil(delegate { return checkButton.Enabled; });
                         Check(checkCount==7 && downloadButton.Visible && downloads==3,"空结果后的重试应恢复下载入口且不得自动开始下载");
                         checkButton.PerformClick(); PumpUntil(delegate { return checkButton.Enabled; });
-                        Check(!downloadButton.Visible && status.Text.Contains("校验") && status.Text.Contains("最新版本 0.4.7"),"缺少校验信息时只显示版本和重试提示");
+                        Check(!downloadButton.Visible && status.Text.Contains("校验") && status.Text.Contains("v"+next),"缺少校验信息时只显示版本和重试提示");
                         checkButton.PerformClick(); PumpUntil(delegate { return checkButton.Enabled; });
+                        Check(status.Text.Contains("已是最新版本"),"连续检查前应显示短时提示");
+                        elapsed.Restart();
+                        checkButton.PerformClick(); PumpUntil(delegate { return checkButton.Enabled; });
+                        PumpUntil(delegate { return elapsed.ElapsedMilliseconds>=4300; });
+                        Check(status.Visible && status.Text.Contains("v"+next) && downloadButton.Visible && dismiss.Visible,
+                            "较早的最新提示计时结束不得收起新结果");
                         release.Reset(); downloadButton.PerformClick();
                         PumpUntil(delegate { return handoffs==2; });
                         form.Close();
@@ -505,7 +583,7 @@ namespace CodexSwitch
                         checkThread=Thread.CurrentThread;
                         started.Set();
                         release.WaitOne(6000);
-                        return new ReleaseCheckResult(ReleaseCheckStatus.UpdateAvailable,"0.4.6","0.4.7",downloadUrl,null);
+                        return new ReleaseCheckResult(ReleaseCheckStatus.UpdateAvailable,current,next.ToString(),downloadUrl,null);
                       },delegate { downloadRequested=true; return null; },delegate { downloadRequested=true; return null; }))
                 {
                     form.Show(); Application.DoEvents();
@@ -773,7 +851,10 @@ namespace CodexSwitch
                     CheckFullyVisible(form.QuotaText,"最小窗口普通额度或重置时间被裁切");
                     CheckFullyVisible(form.DetailName,"最小窗口普通账号名称被裁切");
                     var identityPreview=(DetailPreview)form.Controls.Find("AccountDetails",true)[0];
-                    Check(!form.QuotaText.Text.EndsWith("…") && form.QuotaText.Text.Contains("剩余 36%") && form.QuotaText.Text.Contains("剩余 72%") && form.QuotaText.Text.Contains("Credits 余额：12.50") && form.QuotaText.Text.Contains("周额度：") && identityPreview.Text.Replace("\r","")==identityPreview.CompleteText.Replace("\r",""),"最小窗口普通账号、真实格式余额或第二次重置不可直读");
+                    Check(identityPreview.Text.Replace("\r","")==identityPreview.CompleteText.Replace("\r",""),
+                        "最小窗口身份行不完整，正文高度 "+identityPreview.ClientSize.Height+"，可见字符数 "+identityPreview.TextLength);
+                    Check(!form.QuotaText.Text.EndsWith("…") && form.QuotaText.Text.Contains("剩余 36%") && form.QuotaText.Text.Contains("剩余 72%") && form.QuotaText.Text.Contains("Credits 余额：12.50") && form.QuotaText.Text.Contains("周额度："),
+                        "最小窗口真实格式余额或第二次重置不可直读，正文高度 "+form.QuotaText.ClientSize.Height+"，可见字符数 "+form.QuotaText.TextLength);
                     form.SelectEntry("alpha");
                     CheckFullyVisible((RichTextBox)form.Controls.Find("AccountDetails",true)[0],"最小窗口当前账号身份行被裁切");
                     Check(identityPreview.Text.Contains(current.AccountId) && identityPreview.Text.Contains("当前登录") && !identityPreview.Text.EndsWith("…"),

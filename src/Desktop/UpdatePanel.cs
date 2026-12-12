@@ -13,7 +13,8 @@ namespace CodexSwitch
         private readonly Func<string, UpdateApproval> handoff;
         private readonly Action<bool> setBusy;
         private readonly Label status;
-        private readonly Button checkButton, downloadButton, cancelButton;
+        private readonly Button checkButton, downloadButton, cancelButton, dismissButton;
+        private readonly System.Windows.Forms.Timer hideTimer = new System.Windows.Forms.Timer { Interval = 4000 };
         private ReleaseCheckResult result;
         private CancellationTokenSource pending;
         private bool handingOff, closeAfterCancel;
@@ -28,92 +29,82 @@ namespace CodexSwitch
             this.download = download;
             this.handoff = handoff;
             this.setBusy = setBusy;
-            Dock = DockStyle.Top;
-            AutoSize = true;
-            AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            Margin = Padding.Empty;
-            ColumnCount = 1;
-            RowCount = 4;
-            ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
-            RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            Dock = DockStyle.Fill;
+            BackColor = NativeStyle.Surface;
+            Padding = new Padding(20, 0, 24, 0);
+            Margin = new Padding(0, 0, 0, 1);
+            ColumnCount = 7;
+            RowCount = 1;
+            for (int column = 0; column < ColumnCount; column++)
+                ColumnStyles.Add(column == 2 ? new ColumnStyle(SizeType.Percent, 100) : new ColumnStyle(SizeType.AutoSize));
+            RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-            var brandRow = new TableLayoutPanel { Dock=DockStyle.Fill, ColumnCount=2, RowCount=1, Margin=Padding.Empty };
-            brandRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            brandRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            brandRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             var brand = NativeStyle.Label("Codex Switch", 15, true);
             brand.Name = "BrandLabel";
-            brand.Dock = DockStyle.Top;
-            brand.Height = 32;
+            brand.AutoSize = true;
             brand.TextAlign = ContentAlignment.MiddleLeft;
-            checkButton = TextButton("CheckUpdateButton", "检查更新");
-            brandRow.Controls.Add(brand, 0, 0);
-            brandRow.Controls.Add(checkButton, 1, 0);
-            Controls.Add(brandRow, 0, 0);
+            Controls.Add(brand, 0, 0);
+            var version = NativeStyle.Label(ReleaseCheck.CurrentVersion == null ? "版本未知" : "v" + ReleaseCheck.CurrentVersion, 9, false);
+            version.Name = "CurrentVersionLabel";
+            version.AutoSize = true;
+            version.TextAlign = ContentAlignment.MiddleLeft;
+            version.Margin = new Padding(8, 2, 0, 0);
+            Controls.Add(version, 1, 0);
 
             status = NativeStyle.Label("", 10, false);
             status.Name = "UpdateStatus";
-            status.Dock = DockStyle.Top;
-            status.AutoSize = true;
-            status.Padding = new Padding(0, 0, 0, 6);
+            status.TextAlign = ContentAlignment.MiddleRight;
+            status.Margin = new Padding(12, 0, 8, 0);
+            status.AutoEllipsis = true;
             status.Visible = false;
-            Controls.Add(status, 0, 1);
-            SizeChanged += delegate { status.MaximumSize = new Size(ClientSize.Width, 0); };
+            Controls.Add(status, 2, 0);
 
-            downloadButton = TextButton("DownloadUpdateButton", "立即更新");
+            downloadButton = NativeStyle.Button("DownloadUpdateButton", "立即更新", true);
             downloadButton.AccessibleDescription = "下载并校验安装器，更新后自动重启 Codex Switch";
-            downloadButton.Anchor = AnchorStyles.Left;
-            downloadButton.Margin = new Padding(0, 0, 0, 8);
+            downloadButton.Anchor = AnchorStyles.Right;
+            downloadButton.Size = new Size(88, 32);
+            downloadButton.Margin = Padding.Empty;
             downloadButton.Visible = false;
-            Controls.Add(downloadButton, 0, 2);
-            cancelButton = TextButton("CancelUpdateButton", "取消下载");
-            cancelButton.Anchor = AnchorStyles.Left;
-            cancelButton.Margin = downloadButton.Margin;
+            Controls.Add(downloadButton, 3, 0);
+            cancelButton = NativeStyle.TextButton("CancelUpdateButton", "取消下载", BackColor, NativeStyle.Primary);
             cancelButton.Visible = false;
-            Controls.Add(cancelButton, 0, 3);
+            Controls.Add(cancelButton, 4, 0);
+            dismissButton = NativeStyle.TextButton("DismissUpdateButton", "收起", BackColor, NativeStyle.Muted);
+            dismissButton.AccessibleName = "收起更新提示";
+            dismissButton.Margin = new Padding(6, 0, 0, 0);
+            dismissButton.Visible = false;
+            Controls.Add(dismissButton, 5, 0);
+            // Keep this last column fixed so another click cannot trigger an installation.
+            checkButton = NativeStyle.TextButton("CheckUpdateButton", "检查更新", BackColor, NativeStyle.Primary);
+            checkButton.Margin = new Padding(8, 0, 0, 0);
+            checkButton.MinimumSize = new Size(84, 32);
+            Controls.Add(checkButton, 6, 0);
             checkButton.Click += delegate { StartCheck(); };
             downloadButton.Click += delegate { Download(); };
             cancelButton.Click += delegate { Cancel(false); };
+            dismissButton.Click += delegate {
+                if (dismissButton.Focused) checkButton.Focus();
+                ClearResult();
+            };
+            hideTimer.Tick += delegate {
+                hideTimer.Stop();
+                if (result != null && result.Status == ReleaseCheckStatus.UpToDate) ClearResult();
+            };
         }
 
-        private static Button TextButton(string name, string text)
+        private void ClearResult()
         {
-            var button = new Button
-            {
-                Name = name,
-                Text = text,
-                AccessibleName = text,
-                AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                MinimumSize = new Size(0, 32),
-                Anchor = AnchorStyles.Top | AnchorStyles.Right,
-                Margin = Padding.Empty,
-                BackColor = NativeStyle.Sidebar,
-                ForeColor = NativeStyle.Primary
-            };
-            if (SystemInformation.HighContrast) button.FlatStyle = FlatStyle.System;
-            else
-            {
-                button.FlatStyle = FlatStyle.Flat;
-                button.FlatAppearance.BorderSize = 0;
-                button.FlatAppearance.BorderColor = NativeStyle.Primary;
-                button.FlatAppearance.MouseOverBackColor = Color.FromArgb(228, 233, 239);
-                button.FlatAppearance.MouseDownBackColor = Color.FromArgb(217, 225, 233);
-                button.GotFocus += delegate { button.FlatAppearance.BorderSize = 1; };
-                button.LostFocus += delegate { button.FlatAppearance.BorderSize = 0; };
-            }
-            return button;
+            hideTimer.Stop();
+            result = null;
+            status.Visible = downloadButton.Visible = dismissButton.Visible = false;
+            status.Text = "";
         }
 
         private void StartCheck()
         {
             if (!checkButton.Enabled || !IsHandleCreated) return;
+            ClearResult();
             checkButton.Enabled = false;
-            result = null;
-            downloadButton.Visible = false;
             status.ForeColor = NativeStyle.Muted;
             status.Text = "正在检查更新…";
             status.Visible = true;
@@ -144,18 +135,24 @@ namespace CodexSwitch
             bool available = result.Status == ReleaseCheckStatus.UpdateAvailable && ReleaseCheck.IsOfficialArtifact(result.Artifact);
             bool upToDate = result.Status == ReleaseCheckStatus.UpToDate;
             string detail = result.ErrorMessage ?? CheckError;
-            if (available) detail = "有新版本可用。";
+            if (available) detail = "发现新版本";
             else if (result.Status == ReleaseCheckStatus.UpdateAvailable) detail = "缺少校验信息，请重新检查。";
             else if (upToDate) detail = "已是最新版本。";
             ShowStatus(detail, !available && !upToDate);
+            // Measure after inheriting the form font. Reserve the cancel hit area beside
+            // the download button so a second click never starts or cancels a download.
+            if (available) dismissButton.MinimumSize = cancelButton.PreferredSize;
             downloadButton.Visible = available;
+            dismissButton.Visible = !upToDate;
+            if (upToDate) hideTimer.Start();
         }
 
         private void ShowStatus(string detail, bool error = false)
         {
             status.ForeColor = error ? NativeStyle.Error : NativeStyle.Muted;
-            status.Text = detail + Environment.NewLine + "当前版本 " + (result.CurrentVersion ?? "未知") +
-                Environment.NewLine + "最新版本 " + (result.LatestVersion ?? "未知");
+            string target = result.Status == ReleaseCheckStatus.UpdateAvailable && result.LatestVersion != null
+                ? "v" + result.LatestVersion : "";
+            status.Text = target.Length == 0 ? detail : target + "  ·  " + detail;
         }
 
         internal void Cancel(bool close)
@@ -169,7 +166,11 @@ namespace CodexSwitch
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing && InProgress && !handingOff) pending.Cancel();
+            if (disposing)
+            {
+                hideTimer.Dispose();
+                if (InProgress && !handingOff) pending.Cancel();
+            }
             base.Dispose(disposing);
         }
 
@@ -180,7 +181,7 @@ namespace CodexSwitch
             pending = new CancellationTokenSource();
             var request = pending;
             setBusy(true);
-            checkButton.Enabled = downloadButton.Visible = false;
+            checkButton.Enabled = downloadButton.Visible = dismissButton.Visible = false;
             cancelButton.Enabled = cancelButton.Visible = true;
             ShowStatus("正在下载 0%");
             ThreadPool.QueueUserWorkItem(delegate { RunUpdate(asset, request); });
@@ -244,7 +245,7 @@ namespace CodexSwitch
             cancelButton.Visible = false;
             setBusy(false);
             if (approved || closeAfterCancel) FindForm().Close();
-            else checkButton.Enabled = downloadButton.Visible = true;
+            else checkButton.Enabled = downloadButton.Visible = dismissButton.Visible = true;
         }
     }
 }
