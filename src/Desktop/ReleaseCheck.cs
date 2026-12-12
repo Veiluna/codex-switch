@@ -75,13 +75,15 @@ namespace CodexSwitch
         internal readonly string Location;
         internal readonly byte[] Body;
         internal readonly string RateLimitRemaining;
+        internal readonly long ContentLength;
 
-        internal ReleaseHttpResponse(int statusCode, string location, byte[] body, string rateLimitRemaining = null)
+        internal ReleaseHttpResponse(int statusCode, string location, byte[] body, string rateLimitRemaining = null, long contentLength = -1)
         {
             StatusCode = statusCode;
             Location = location;
             Body = body;
             RateLimitRemaining = rateLimitRemaining;
+            ContentLength = contentLength;
         }
     }
 
@@ -94,6 +96,7 @@ namespace CodexSwitch
         private const string InvalidRelease = "无法核实 GitHub 上的正式版本，请稍后重试。";
         private const string InvalidInstaller = "无法核实此版本的官方安装器，请稍后重试。";
         private const string RateLimited = "GitHub 暂时限制了更新检查，请稍后重试。";
+        private const string UnverifiedFallback = "GitHub 限流，无法核实安装包，请稍后重试。";
         private const string ConnectionFailed = "无法连接到 GitHub 检查更新，请检查网络后重试。";
         private const int RequestTimeoutMilliseconds = 5000;
         private const int CheckTimeoutMilliseconds = 12000;
@@ -114,8 +117,13 @@ namespace CodexSwitch
 
         internal static ReleaseCheckResult Check(Version installed)
         {
+            return Check(installed, CreateTransport());
+        }
+
+        internal static Func<HttpWebRequest, ReleaseHttpResponse> CreateTransport()
+        {
             var elapsed = Stopwatch.StartNew();
-            return Check(installed, request => Send(request, CheckTimeoutMilliseconds - (int)elapsed.ElapsedMilliseconds));
+            return request => Send(request, CheckTimeoutMilliseconds - (int)elapsed.ElapsedMilliseconds);
         }
 
         internal static ReleaseCheckResult Check(Version installed, Func<HttpWebRequest, ReleaseHttpResponse> send)
@@ -138,10 +146,21 @@ namespace CodexSwitch
                 latest = ParseTag(tag);
                 if (latest == null) return Failure(installed, null, RateLimited);
 
-                // Probe the public download URL without following or storing the signed redirect.
                 string download = DownloadAddress(tag, InstallerName(latest));
                 response = send(CreateRequest(download, "HEAD"));
-                return IsOfficialAssetRedirect(response) ? Success(installed, latest, download) : Failure(installed, latest, InvalidInstaller);
+                if (!IsOfficialAssetRedirect(response)) return Failure(installed, latest, InvalidInstaller);
+                if (IsUpToDate(installed, latest)) return Success(installed, latest, download);
+
+                // The public asset list has GitHub's SHA-256, but rounds the displayed size.
+                // Probe only the validated storage host for the exact length. Never retain the signed URL.
+                var listing = CreateRequest(ReleasesUrl + "expanded_assets/" + tag, "GET");
+                listing.Accept = "text/html";
+                string digest = ReadPublicDigest(send(listing), download, InstallerName(latest));
+                if (digest == null) return Failure(installed, latest, UnverifiedFallback);
+                var headers = send(CreateRequest(response.Location, "HEAD"));
+                var artifact = new ReleaseArtifact(latest, InstallerName(latest), download, headers.ContentLength, digest);
+                return headers.StatusCode == 200 && IsOfficialArtifact(artifact)
+                    ? Success(installed, latest, download, artifact) : Failure(installed, latest, UnverifiedFallback);
             }
             catch (WebException)
             {
@@ -248,7 +267,8 @@ namespace CodexSwitch
                         using (Stream stream = response.GetResponseStream())
                             body = ReadResponseBody(stream, response.ContentLength);
                     }
-                    return new ReleaseHttpResponse((int)response.StatusCode, response.Headers[HttpResponseHeader.Location], body, remaining);
+                    return new ReleaseHttpResponse((int)response.StatusCode, response.Headers[HttpResponseHeader.Location],
+                        body, remaining, response.ContentLength);
                 }
             }
         }
@@ -269,6 +289,42 @@ namespace CodexSwitch
                 }
                 return contentLength < 0 || body.Length == contentLength ? body.ToArray() : null;
             }
+        }
+
+        // Accept only the GitHub-generated attachment fragment, never release notes or arbitrary page links.
+        // If GitHub changes its markup, fail closed rather than selecting a digest from another attachment.
+        private static string ReadPublicDigest(ReleaseHttpResponse response, string download, string name)
+        {
+            if (response.StatusCode != 200 || response.Body == null || response.Body.Length > MaximumResponseBytes)
+                return null;
+            try
+            {
+                // This boolean HTML attribute has no value in the fragment returned by GitHub.
+                string fragment = StrictUtf8.GetString(response.Body)
+                    .Replace(" data-clipboard-copy-feedback>", " data-clipboard-copy-feedback=\"\">");
+                var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null,
+                    MaxCharactersInDocument = MaximumResponseBytes };
+                XElement root;
+                using (var reader = XmlReader.Create(new StringReader(fragment), settings))
+                    root = XElement.Load(reader);
+                string path = new Uri(download).AbsolutePath;
+                var links = root.Descendants("a").Where(a => (string)a.Attribute("href") == path ||
+                    a.Value.Trim() == name).Take(2).ToArray();
+                if (links.Length != 1 || (string)links[0].Attribute("href") != path || links[0].Value.Trim() != name)
+                    return null;
+                var row = links[0].Ancestors("li").FirstOrDefault();
+                if (row == null || row.Descendants("a").Count() != 1 || row.Descendants("li").Any()) return null;
+                var copies = row.Descendants("clipboard-copy").Take(2).ToArray();
+                if (copies.Length != 1 || (string)copies[0].Attribute("aria-label") != "Copy to clipboard digest for " + name)
+                    return null;
+                string digest = (string)copies[0].Attribute("value");
+                if (digest == null || !Sha256Digest.IsMatch(digest)) return null;
+                var labels = row.Descendants("span").Where(s => !s.HasElements && s.Value.StartsWith("sha256:", StringComparison.Ordinal))
+                    .Take(2).ToArray();
+                return labels.Length == 1 && labels[0].Value == digest ? digest : null;
+            }
+            catch (XmlException) { return null; }
+            catch (DecoderFallbackException) { return null; }
         }
 
         private static bool IsRateLimited(ReleaseHttpResponse response)

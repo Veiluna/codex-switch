@@ -1,4 +1,4 @@
-param([switch]$Live, [switch]$WithJunction)
+param([switch]$Live, [switch]$WithJunction, [switch]$LiveFallback)
 
 $ErrorActionPreference = 'Stop'
 $project = Split-Path $PSScriptRoot -Parent
@@ -36,6 +36,10 @@ try {
     if ($Live) {
         & $exe --live (Join-Path $temporary 'live-updates')
         if ($LASTEXITCODE -ne 0) { throw 'GitHub release smoke test failed.' }
+    }
+    if ($LiveFallback) {
+        & $exe --live-fallback (Join-Path $temporary 'live-fallback')
+        if ($LASTEXITCODE -ne 0) { throw 'GitHub public fallback smoke test failed.' }
     }
 } finally {
     $resolvedTemporary = [IO.Path]::GetFullPath($temporary)

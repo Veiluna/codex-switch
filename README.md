@@ -8,7 +8,7 @@
 
 ## 下载与安装
 
-从 [GitHub 最新发布页](https://github.com/Veiluna/codex-switch/releases/latest) 下载 Windows x64 安装程序。v0.4.8 的文件名为 `CodexSwitch-Setup-0.4.8-x64.exe`。
+从 [GitHub 最新发布页](https://github.com/Veiluna/codex-switch/releases/latest) 下载 Windows x64 安装程序。v0.4.9 的文件名为 `CodexSwitch-Setup-0.4.9-x64.exe`。
 
 双击安装器，点击“安装位置”旁的“浏览…”选择文件夹，也可直接输入本地绝对路径。程序会安装在框中显示的目录。已有安装改选目录时，界面会提示迁移，点击“安装”后才生效。
 
@@ -22,14 +22,16 @@
 
 安装器确认原安装记录后，Codex Switch 会自动退出，在原目录升级并重新打开。原来只安装了桌面端，更新后仍然只安装桌面端。原来同时安装了 CLI，两者会一起更新。更新不会关闭 Codex 客户端，账号和登录凭据留在本机。
 
-**首次从 v0.4.6 或更早版本升级**，请先退出切换器并手动运行新版安装器一次。之后可使用程序内更新。只有 CLI 的用户仍可用下方命令升级。下载失败或无法核实安装包时，请稍后重新检查。
+从 v0.4.9 起，遇到 GitHub API 限流时，切换器会从正式发布页的附件列表读取 SHA-256，并向官方存储查询精确字节数。校验信息不完整时会停止更新。整个过程无需 GitHub 登录或令牌。
+
+**旧版升级**　如果 v0.4.7 或 v0.4.8 提示“缺少校验信息”，可以等待限流解除后重试，也可以退出切换器并运行[最新版安装器](https://github.com/Veiluna/codex-switch/releases/latest)，保留原目录和组件。从 v0.4.6 或更早版本升级时请手动运行安装器一次。只有 CLI 的用户仍可用下方命令升级。
 
 ### 命令行安装
 
 在下载目录的 cmd 中只安装 CLI 并等待安装完成：
 
 ```cmd
-start "" /wait ".\CodexSwitch-Setup-0.4.8-x64.exe" install --quiet --components cli
+start "" /wait ".\CodexSwitch-Setup-0.4.9-x64.exe" install --quiet --components cli
 echo %ERRORLEVEL%
 ```
 

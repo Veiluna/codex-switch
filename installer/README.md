@@ -1,6 +1,6 @@
 # Windows 构建和安装
 
-在 Windows x64 上运行 `build.cmd`。发布附件为 `dist/CodexSwitch-Setup-0.4.8-x64.exe`。桌面和命令行二进制、构建记录与校验清单留在本地供验收使用。Windows 原生程序使用系统 .NET Framework 4.8 C# 编译器和 Windows PowerShell 5.1。需要测试本地 npm 包时可加 `-IncludeNpm`。用户双击安装或使用静默安装均可离线完成。
+在 Windows x64 上运行 `build.cmd`。发布附件为 `dist/CodexSwitch-Setup-0.4.9-x64.exe`。桌面和命令行二进制、构建记录与校验清单留在本地供验收使用。Windows 原生程序使用系统 .NET Framework 4.8 C# 编译器和 Windows PowerShell 5.1。需要测试本地 npm 包时可加 `-IncludeNpm`。用户双击安装或使用静默安装均可离线完成。
 
 从 v0.4.7 起，桌面端可以下载并校验新版安装器。程序内升级只适用于已有的原生桌面安装。安装器会核对正在运行的切换器及其安装记录，通知切换器退出，等待该实例结束后在原目录按原组件选择安装。安装完成后自动启动原位置的桌面端。缺少有效安装记录时，升级会停止，避免在默认目录额外安装一份。
 

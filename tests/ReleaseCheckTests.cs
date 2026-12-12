@@ -24,7 +24,8 @@ namespace CodexSwitch
         {
             try
             {
-                if (args.Length == 2 && args[0] == "--live") return SmokeTest(args[1]);
+                if (args.Length == 2 && (args[0] == "--live" || args[0] == "--live-fallback"))
+                    return SmokeTest(args[1], args[0] == "--live-fallback");
                 if (args.Length == 2 && args[0] == "--fixture")
                 {
                     using (EventWaitHandle stop = EventWaitHandle.OpenExisting(args[1]))
@@ -36,6 +37,7 @@ namespace CodexSwitch
                 VerifyAssets();
                 VerifyTransport();
                 VerifyRateLimitFallback();
+                VerifyFallbackIntegrity();
                 VerifyArtifact();
                 VerifyDownload(args[0]);
                 VerifyHandoff(args[0]);
@@ -72,7 +74,7 @@ namespace CodexSwitch
             ReleaseCheckResult fallback = ReleaseCheck.Check(Installed, request => request.Method == "GET"
                 ? new ReleaseHttpResponse(429, null, null)
                 : new ReleaseHttpResponse(302, request.Address.AbsoluteUri == Download ? Storage : "https://github.com/Veiluna/codex-switch/releases/tag/v0.4.10", null));
-            AssertDiscoveryOnly(fallback);
+            AssertError(fallback, "0.4.10", "Do not offer an update if the public digest cannot be verified.");
         }
 
         private static void AssertDiscoveryOnly(ReleaseCheckResult result)
@@ -396,6 +398,64 @@ namespace CodexSwitch
             Assert(!String.IsNullOrWhiteSpace(request.UserAgent) && request.Accept == "application/vnd.github+json", "Identify the client and request release JSON.");
         }
 
+        private static string AttachmentRow()
+        {
+            return "<li><a href=\"" + new Uri(Download).AbsolutePath + "\"><span>" + Installer +
+                "</span></a><span>" + Digest + "</span><clipboard-copy aria-label=\"Copy to clipboard digest for " +
+                Installer + "\" value=\"" + Digest + "\"></clipboard-copy>" +
+                "<div data-clipboard-copy-feedback></div><span>833 KB</span></li>";
+        }
+
+        private static ReleaseCheckResult ProbeMetadata(ReleaseHttpResponse listing, ReleaseHttpResponse storage)
+        {
+            int requests = 0;
+            return ReleaseCheck.Check(Installed, request =>
+            {
+                switch (++requests)
+                {
+                    case 1: return new ReleaseHttpResponse(403, null, null, "0");
+                    case 2: return new ReleaseHttpResponse(302, "https://github.com/Veiluna/codex-switch/releases/tag/v0.4.10", null);
+                    case 3: return new ReleaseHttpResponse(302, Storage, null);
+                    case 4: return listing;
+                    case 5:
+                        Assert(storage != null, "Invalid public metadata must stop before contacting storage.");
+                        return storage;
+                    default: throw new InvalidOperationException("Do not follow unexpected metadata redirects.");
+                }
+            });
+        }
+
+        private static void VerifyFallbackIntegrity()
+        {
+            string row = AttachmentRow();
+            string other = row.Replace(Installer, "Other.exe");
+            var valid = new ReleaseHttpResponse(200, null, Encode("<ul>" + other + row + "</ul>"));
+            var exact = new ReleaseHttpResponse(200, null, null, null, 852480);
+            Assert(ProbeMetadata(valid, exact).Artifact.Size == 852480, "Ignore rounded display size and other attachment rows.");
+            foreach (string invalid in new[] { "", other, row + row, row.Replace("v0.4.10/", "v0.4.11/"),
+                row.Replace("Veiluna", "Other"), row + row.Replace("Veiluna", "Other"),
+                row + row.Replace("v0.4.10/", "v0.4.11/"), row.Replace("digest for ", "digest for wrong-"),
+                row.Replace(Digest, Digest.Substring(1)), row.Replace("value=\"" + Digest, "value=\"sha256:" + new string('a',64)),
+                row.Replace("</li>", "<span>" + Digest + "</span></li>"),
+                row.Replace("<clipboard-copy", "</li><li><clipboard-copy"),
+                row.Replace("<a ", "<a href=\"/other\" "), row.Replace("</li>", "") })
+            {
+                var failed = ProbeMetadata(new ReleaseHttpResponse(200, null, Encode("<ul>" + invalid + "</ul>")), null);
+                AssertError(failed, "0.4.10", "Reject incomplete, ambiguous or unrelated public metadata.");
+                Assert(failed.Artifact == null && failed.ErrorMessage.Contains("限流"), "Explain the limit without offering an installer.");
+            }
+            foreach (var invalid in new[] { new ReleaseHttpResponse(200, null, new byte[]{0xff}),
+                new ReleaseHttpResponse(200, null, Encode("<!DOCTYPE ul><ul>" + row + "</ul>")),
+                new ReleaseHttpResponse(200, null, new byte[ReleaseCheck.MaximumResponseBytes+1]),
+                new ReleaseHttpResponse(302, Storage, valid.Body), new ReleaseHttpResponse(503, null, valid.Body) })
+                AssertError(ProbeMetadata(invalid, null), "0.4.10", "Invalid attachment response.");
+            foreach (var invalid in new[] { new ReleaseHttpResponse(200, null, null),
+                new ReleaseHttpResponse(200, null, null, null, 0),
+                new ReleaseHttpResponse(200, null, null, null, ReleaseCheck.MaximumInstallerBytes+1),
+                new ReleaseHttpResponse(302, Storage, null, null, 3), new ReleaseHttpResponse(206, null, null, null, 3) })
+                AssertError(ProbeMetadata(valid, invalid), "0.4.10", "Only a bounded full response length may be trusted.");
+        }
+
         private static void VerifyRateLimitFallback()
         {
             const string latestPage = "https://github.com/Veiluna/codex-switch/releases/latest";
@@ -415,7 +475,21 @@ namespace CodexSwitch
                     requests++;
                     Assert(!request.AllowAutoRedirect && request.Credentials == null && !request.UseDefaultCredentials, "Fallback requests also use anonymous HTTP without redirects.");
                     if (requests == 1) return limit;
-                    Assert(request.Method == "HEAD", "Make a metadata-only fallback request.");
+                    Assert(request.CookieContainer == null && request.Headers["Authorization"] == null,
+                        "Never attach user credentials to a fallback request.");
+                    if (requests == 4)
+                    {
+                        Assert(request.Method == "GET" && request.Accept == "text/html" &&
+                            request.Address.AbsoluteUri == "https://github.com/Veiluna/codex-switch/releases/expanded_assets/v0.4.10",
+                            "Request the public attachment list for exactly this tag.");
+                        return new ReleaseHttpResponse(200, null, Encode("<div><ul>" + AttachmentRow() + "</ul></div>"));
+                    }
+                    Assert(request.Method == "HEAD", "Only inspect headers for redirects and installer length.");
+                    if (requests == 5)
+                    {
+                        Assert(request.Address.AbsoluteUri == storage, "Read the exact size only from official storage.");
+                        return new ReleaseHttpResponse(200, null, null, null, 3);
+                    }
                     if (requests == 2)
                     {
                         Assert(request.Address.AbsoluteUri == latestPage, "Resolve the latest release from the fixed repository.");
@@ -424,8 +498,9 @@ namespace CodexSwitch
                     Assert(request.Address.AbsoluteUri == Download, "Probe only the canonical installer URL.");
                     return new ReleaseHttpResponse(302, storage, null);
                 });
-                Assert(requests == 3 && fallback.Status == ReleaseCheckStatus.UpdateAvailable && fallback.DownloadUrl == Download,
-                    "Use the canonical installer URL after an official asset redirect.");
+                Assert(requests == 5 && fallback.Status == ReleaseCheckStatus.UpdateAvailable && fallback.DownloadUrl == Download &&
+                    ReleaseCheck.IsOfficialArtifact(fallback.Artifact) && fallback.Artifact.Size == 3 && fallback.Artifact.Digest == Digest,
+                    "Rate-limited users must receive a verifiable installer, not just a version.");
             }
 
             foreach (string invalid in new[] { null, "/Veiluna/codex-switch/releases/tag/v0.4.10", latestTag + "?argument=1", latestTag + "-rc.1",
@@ -521,9 +596,15 @@ namespace CodexSwitch
             Assert(ReleaseCheck.Check(Installed, network).Status == ReleaseCheckStatus.UpdateAvailable, "A fresh manual check can succeed after timeout.");
         }
 
-        private static int SmokeTest(string cache)
+        private static int SmokeTest(string cache, bool simulateLimit)
         {
-            ReleaseCheckResult result = ReleaseCheck.Check(new Version(0, 4, 4));
+            var transport = ReleaseCheck.CreateTransport();
+            int requests = 0;
+            ReleaseCheckResult result = ReleaseCheck.Check(new Version(0, 4, 4), request =>
+                ++requests == 1 && simulateLimit ? new ReleaseHttpResponse(403, null, null, "0") : transport(request));
+            Console.WriteLine("First API response: {0}; live metadata requests: {1}.",
+                simulateLimit ? "simulated rate limit" : "live", requests - (simulateLimit ? 1 : 0));
+            if (simulateLimit) Assert(requests == 5, "Expected all public fallback requests.");
             if (result.Status == ReleaseCheckStatus.Error)
             {
                 Console.Error.WriteLine(result.ErrorMessage);
