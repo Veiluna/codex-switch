@@ -10,9 +10,11 @@ using CodexSwitch;
 internal static class AccountServiceReviewTests
 {
     static int checks, failures;
-    static byte[] Auth(string user,string work) {
-        string jwt="h."+Convert.ToBase64String(Encoding.UTF8.GetBytes("{\"https://api.openai.com/auth\":{\"chatgpt_user_id\":\""+user+"\",\"chatgpt_account_id\":\""+work+"\"}}" )).TrimEnd('=').Replace('+','-').Replace('/','_')+".s";
-        return Encoding.UTF8.GetBytes("{\"tokens\":{\"account_id\":\""+work+"\",\"id_token\":\""+jwt+"\",\"access_token\":\""+jwt+"\"}}");
+    static byte[] Auth(string user,string work,string fallback=null,string rotation="") {
+        string userClaims=(user==null?"":"\"chatgpt_user_id\":\""+user+"\",")+
+            (fallback==null?"":"\"user_id\":\""+fallback+"\",");
+        string jwt="h."+Convert.ToBase64String(Encoding.UTF8.GetBytes("{\"https://api.openai.com/auth\":{"+userClaims+"\"chatgpt_account_id\":\""+work+"\"}}" )).TrimEnd('=').Replace('+','-').Replace('/','_')+".s";
+        return Encoding.UTF8.GetBytes("{\"tokens\":{\"account_id\":\""+work+"\",\"id_token\":\""+jwt+"\",\"access_token\":\""+jwt+"\",\"refresh_token\":\"fake-"+rotation+"\"}}");
     }
     static bool Failed(AccountService service) {
         var property=typeof(AccountService).GetProperty("CurrentReadFailed");
@@ -111,8 +113,66 @@ internal static class AccountServiceReviewTests
         }
         Console.WriteLine("评审修复检查："+checks+" 项，失败 "+failures+" 项。");
         if(failures>0) Environment.Exit(1);
+        CrossAccountSwitch();
         WorkspaceSelection();
         CurrentIdentity();
+    }
+
+    static void CrossAccountSwitch() {
+        string root=Path.Combine(Environment.CurrentDirectory,"tests",".tmp-cross-account-"+Guid.NewGuid().ToString("N"));
+        string accounts=Path.Combine(root,"accounts"),auth=Path.Combine(root,"auth.json");
+        Directory.CreateDirectory(accounts);
+        string teamPath=Path.Combine(accounts,"team_auth.json"),personalPath=Path.Combine(accounts,"personal_auth.json");
+        string marker=Path.Combine(accounts,".current");
+        byte[] team=Auth("team-user","team-space","other-field","rotated");
+        byte[] personal=Auth(null,"personal-space","personal-user");
+        File.WriteAllBytes(teamPath,Auth("team-user","team-space","other-field"));
+        File.WriteAllBytes(auth,team); File.WriteAllBytes(personalPath,personal); File.WriteAllText(marker,"team");
+        try {
+            using(var service=new AccountService(root))
+            using(var legacy=new LegacyOperations()) {
+                typeof(LegacyOperations).GetMethod("Initialize",BindingFlags.Instance|BindingFlags.NonPublic).Invoke(legacy,null);
+                var runspace=(Runspace)typeof(LegacyOperations).GetField("runspace",BindingFlags.Instance|BindingFlags.NonPublic).GetValue(legacy);
+                using(var ps=PowerShell.Create()) {
+                    ps.Runspace=runspace;
+                    ps.AddScript(@"$global:running=$true
+function Get-SwitchDesktopState { [pscustomobject]@{Known=$true;Processes=@(if($global:running){42});LaunchId='fake'} }
+function Invoke-SwitchDesktopProcessAction { $global:running=$false; return $true }
+function Start-SwitchDesktop { $global:running=$true; return $true }",false).Invoke();
+                }
+                service.SwitchBackend=legacy.SwitchShared;
+                var departures=new List<string>();
+                service.FetchQuota=delegate(byte[] bytes) {
+                    departures.Add(Convert.ToBase64String(bytes));
+                    throw new IOException("synthetic quota unavailable");
+                };
+                var approvals=new List<string>();
+                Func<string,string,bool> approve=delegate(string phase,string name){approvals.Add(phase+":"+name);return true;};
+                CatalogEntry[] entries=service.List();
+                Check("团队登录使用首选用户标识并可确认",delegate {
+                    return entries[0].Name=="team" && entries[0].CurrentIdentityVerified && entries[0].UserId=="team-user";
+                });
+                CatalogEntry target=Array.Find(entries,delegate(CatalogEntry entry){return entry.Name=="personal";});
+                OperationResult result=service.Switch(target.Name,target.SnapshotId,approve);
+                Check("团队切到其他账号个人空间，关闭重启并保存轮换后的原存档（"+result.Code+"）",delegate {
+                    return result.Success && result.Code=="SwitchedAndRestarted" &&
+                        approvals.Count==1 && approvals[0]=="Close:personal" &&
+                        departures.Count==1 && departures[0]==Convert.ToBase64String(team) &&
+                        Convert.ToBase64String(File.ReadAllBytes(teamPath))==Convert.ToBase64String(team) &&
+                        Convert.ToBase64String(File.ReadAllBytes(auth))==Convert.ToBase64String(personal) && File.ReadAllText(marker)=="personal";
+                });
+                File.WriteAllBytes(auth,personal); File.WriteAllText(marker,"personal"); File.WriteAllBytes(teamPath,team);
+                approvals.Clear(); departures.Clear();
+                target=Array.Find(service.List(),delegate(CatalogEntry entry){return entry.Name=="team";});
+                result=service.Switch(target.Name,target.SnapshotId,approve);
+                Check("从其他账号个人空间返回团队，确认退出且额度捕获使用个人凭据（"+result.Code+"）",delegate {
+                    return result.Success && result.Code=="SwitchedAndRestarted" && approvals.Count==1 &&
+                        approvals[0]=="Close:team" && departures.Count==1 && departures[0]==Convert.ToBase64String(personal) &&
+                        Convert.ToBase64String(File.ReadAllBytes(auth))==Convert.ToBase64String(team) && File.ReadAllText(marker)=="team";
+                });
+            }
+        } finally {Directory.Delete(root,true);}
+        if(failures>0) Environment.Exit(1);
     }
 
     static void CurrentIdentity() {
@@ -130,6 +190,7 @@ internal static class AccountServiceReviewTests
                     "{\"auth_mode\":\"chatgpt\",\"tokens\":{\"account_id\":\"workspace-a\",\"access_token\":\"fake-no-claims\"}}",
                     original.Replace("\"account_id\":\"workspace-a\"","\"account_id\":\"conflicting-workspace\""),
                     Encoding.UTF8.GetString(Auth("None","workspace-a")),
+                    Encoding.UTF8.GetString(Auth("unknown","workspace-a","same-user")),
                     Encoding.UTF8.GetString(Auth("same-user","unknown"))
                 };
                 foreach(string json in invalid) {
@@ -140,6 +201,11 @@ internal static class AccountServiceReviewTests
                         return current!=null && field!=null && !(bool)field.GetValue(current);
                     });
                 }
+                File.WriteAllBytes(auth,Auth("same-user","workspace-a","unknown"));
+                Check("有效主用户标识不受未使用的备用占位符影响",delegate {
+                    CatalogEntry entry=service.List()[0];
+                    return entry.IsCurrent && entry.CurrentIdentityVerified && entry.UserId=="same-user";
+                });
                 File.WriteAllBytes(auth,known);
                 Check("完整managed活动身份可确认，非当前存档不带确认能力",delegate {
                     var field=typeof(CatalogEntry).GetField("CurrentIdentityVerified");

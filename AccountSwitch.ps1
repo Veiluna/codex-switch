@@ -14,6 +14,16 @@ function ConvertFrom-SwitchJson {
     return ($text | ConvertFrom-Json -ErrorAction Stop)
 }
 
+function Get-SwitchClaimUser {
+    param($Claims)
+    # Codex uses chatgpt_user_id first and user_id only when it is absent.
+    # Distinct strings in these two fields of one token do not conflict.
+    $value = $Claims.chatgpt_user_id
+    if ($null -eq $value) { $value = $Claims.user_id }
+    if ($null -ne $value -and -not (Test-SwitchKnownIdentityValue $value)) { throw '用户标识无效。' }
+    return $value
+}
+
 function Get-SwitchIdentity {
     param([byte[]]$Bytes)
     try {
@@ -31,16 +41,16 @@ function Get-SwitchIdentity {
                 $payload = $payload.PadRight($payload.Length + ((4 - $payload.Length % 4) % 4), '=')
                 $claims = ConvertFrom-SwitchJson ([Convert]::FromBase64String($payload))
                 $claim = $claims.'https://api.openai.com/auth'
-                $user = if ($claim.chatgpt_user_id) { $claim.chatgpt_user_id } else { $claim.user_id }
+                $user = Get-SwitchClaimUser $claim
                 if (-not $account) { $account = $claim.chatgpt_account_id }
                 if ($claim.chatgpt_account_id -cne $account) { return $null }
             }
         }
-        if ($account -isnot [string] -or [string]::IsNullOrWhiteSpace($account) -or $account -cne $account.Trim()) { return $null }
-        if ($user -is [string] -and -not [string]::IsNullOrWhiteSpace($user) -and $user -ceq $user.Trim()) {
+        if (-not (Test-SwitchKnownIdentityValue $account)) { return $null }
+        if ($null -ne $user) {
             return [pscustomobject]@{ Kind='User'; Account=$account; Owner=$user }
         }
-        if ($owner -is [string] -and -not [string]::IsNullOrWhiteSpace($owner) -and $owner -ceq $owner.Trim()) {
+        if (Test-SwitchKnownIdentityValue $owner) {
             return [pscustomobject]@{ Kind='Login'; Account=$account; Owner=$owner }
         }
     } catch { return $null }
@@ -73,13 +83,10 @@ function Get-SwitchWorkspaceIdentity {
             $payload = $parts[1].Replace('-','+').Replace('_','/')
             $payload = $payload.PadRight($payload.Length + ((4 - $payload.Length % 4) % 4),'=')
             $claims = (ConvertFrom-SwitchJson ([Convert]::FromBase64String($payload))).'https://api.openai.com/auth'
-            $claimUser=$null
-            foreach ($candidate in @($claims.chatgpt_user_id,$claims.user_id)) {
-                if ($null -eq $candidate) { continue }
-                if (-not (Test-SwitchKnownIdentityValue $candidate)) { return $null }
-                if ($user -and $user -cne $candidate) { return [pscustomobject]@{Conflict=$true} }
-                $user = $candidate
-                $claimUser = $candidate
+            $claimUser = Get-SwitchClaimUser $claims
+            if ($null -ne $claimUser) {
+                if ($user -and $user -cne $claimUser) { return [pscustomobject]@{Conflict=$true} }
+                $user = $claimUser
             }
             $candidate = $claims.chatgpt_account_id
             if ($candidate -is [string] -and -not [string]::IsNullOrWhiteSpace($candidate)) {

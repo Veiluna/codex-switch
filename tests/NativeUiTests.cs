@@ -1,5 +1,7 @@
 using System;
+using System.Diagnostics;
 using System.Drawing;
+using System.IO;
 using System.Threading;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
@@ -84,6 +86,10 @@ namespace CodexSwitch
         }
         private static CatalogEntry Entry(string name, bool current, bool saved)
                 { return new CatalogEntry { Name = name, IsCurrent = current, IsSaved = saved, SnapshotId = "snapshot-"+name, AccountId = "fixture-"+name, QuotaText = "5小时窗口：上次剩余 0%", Windows = new QuotaWindow[0] }; }
+        private static MainForm AccountsForm(FakeService service)
+        {
+            return new MainForm(service,delegate { return null; },delegate { throw new InvalidOperationException(); },delegate { throw new InvalidOperationException(); });
+        }
         private static void CheckApprovals(MainForm form,FakeService fake,string[] phases,bool[] expected,string[] targets=null)
         {
             fake.ConfirmPhases=phases; fake.ConfirmTargets=targets;
@@ -109,7 +115,7 @@ namespace CodexSwitch
         {
             var target=Entry("approval-target",false,true);
             var fake=new FakeService { Entries=new[]{Entry("approval-current",true,true),target} };
-            using(var form=new MainForm(fake))
+            using(var form=AccountsForm(fake))
             {
                 form.Show(); Application.DoEvents(); form.SelectEntry(target.Name);
                 CheckSwitchRisk(form);
@@ -150,7 +156,7 @@ namespace CodexSwitch
             using(var resume=new ManualResetEvent(false))
             {
                 fake=new FakeService { Entries=new[]{target}, ConfirmPhases=new[]{"Close","Force"}, BeforeApprovals=delegate { resume.WaitOne(6000); } };
-                using(var form=new MainForm(fake))
+                using(var form=AccountsForm(fake))
                 {
                     form.Show(); Application.DoEvents(); form.SelectEntry(target.Name);
                     ((Button)form.Controls.Find("SwitchButton",true)[0]).PerformClick();
@@ -161,6 +167,102 @@ namespace CodexSwitch
                 }
             }
         }
+        private static VerifiedInstaller FakeInstaller(bool executable=false)
+        {
+            string directory=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"fixture-cache");
+            var cache=ReleaseCache.Open(directory,true);
+            string path=Path.Combine(directory,Guid.NewGuid().ToString("N")+"-CodexSwitch-Setup-0.4.7-x64.exe");
+            if(executable) File.Copy(Application.ExecutablePath,path);
+            else File.WriteAllText(path,"fake-data");
+            return new VerifiedInstaller(path,ReleaseCache.OpenInstaller(path),cache);
+        }
+        private static int InstallerFixture(string[] args)
+        {
+            string root=Environment.GetEnvironmentVariable("CODEX_HOME");
+            Check(args.Length==9 && args[0]=="update" && args[1]=="--pid" && args[3]=="--started" &&
+                args[5]=="--desktop" && args[7]=="--ready","交接参数错误");
+            using(var desktop=Process.GetProcessById(Int32.Parse(args[2])))
+            using(var ready=EventWaitHandle.OpenExisting(@"Local\CodexSwitch.UpdateReady."+args[8]))
+            {
+                Check(desktop.StartTime.ToUniversalTime().Ticks==Int64.Parse(args[4]) && desktop.MainModule.FileName==args[6],"交接的桌面进程身份错误");
+                File.WriteAllText(Path.Combine(root,"started"),Application.ExecutablePath);
+                if(File.Exists(Path.Combine(root,"silent"))) { Thread.Sleep(10000); return 2; }
+                using(var approve=EventWaitHandle.OpenExisting(@"Local\CodexSwitch.UpdateApprove."+args[8]))
+                {
+                    if(File.Exists(Path.Combine(root,"early-exit")))
+                    {
+                        using(var child=Process.GetCurrentProcess()) File.WriteAllText(Path.Combine(root,"pid"),child.Id.ToString());
+                        ready.Set();
+                        Check(SpinWait.SpinUntil(()=>File.Exists(Path.Combine(root,"stop")),5000),"夹具未收到提前退出请求");
+                        return 4;
+                    }
+                    ready.Set();
+                    if(!approve.WaitOne(10000)) return 3;
+                    File.WriteAllText(Path.Combine(root,"pending"),Application.ExecutablePath);
+                    File.Move(Path.Combine(root,"pending"),Path.Combine(root,"approved"));
+                    return 0;
+                }
+            }
+        }
+        private static void RunHandoffTests()
+        {
+            const string url="https://github.com/Veiluna/codex-switch/releases/download/v0.4.7/CodexSwitch-Setup-0.4.7-x64.exe";
+            string root=Directory.CreateDirectory(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"fake home")).FullName;
+            string silent=Path.Combine(root,"silent"), started=Path.Combine(root,"started"), approved=Path.Combine(root,"approved");
+            string path=null;
+            using(var launching=new ManualResetEvent(false))
+            using(var resume=new ManualResetEvent(false))
+            using(var ready=new ManualResetEvent(false))
+            using(var form=new MainForm(new FakeService { Entries=new[]{Entry("update",true,true)} },
+                delegate { return new ReleaseCheckResult(ReleaseCheckStatus.UpdateAvailable,"0.4.6","0.4.7",url,null,
+                    new ReleaseArtifact(new Version(0,4,7),"CodexSwitch-Setup-0.4.7-x64.exe",url,100,"sha256:"+new string('a',64))); },
+                delegate { var installer=FakeInstaller(true); path=installer.Path; return installer; },
+                delegate(string file) {
+                    launching.Set();
+                    if(!resume.WaitOne(5000)) throw new TimeoutException();
+                    var approval=new UpdateHandoff(root,File.Exists(Path.Combine(root,"early-exit")) ? 15000 : 1500).Start(file);
+                    ready.Set();
+                    return approval;
+                }))
+            {
+                form.Show(); Application.DoEvents();
+                var check=(Button)form.Controls.Find("CheckUpdateButton",true)[0];
+                var download=(Button)form.Controls.Find("DownloadUpdateButton",true)[0];
+                var status=(Label)form.Controls.Find("UpdateStatus",true)[0];
+                check.PerformClick(); PumpUntil(delegate { return download.Visible; });
+                File.WriteAllText(silent,"");
+                resume.Set(); download.PerformClick();
+                PumpUntil(delegate { return !form.OperationBusy; });
+                Check(File.ReadAllText(started)==path && !ready.WaitOne(0) && !File.Exists(path) && !form.IsDisposed &&
+                    status.Text.Contains("重试") && download.Visible,"无 ready 信号时应终止夹具并保留重试");
+                File.Delete(silent); launching.Reset(); resume.Reset();
+                download.PerformClick(); PumpUntil(delegate { return launching.WaitOne(0); });
+                resume.Set();
+                Check(ready.WaitOne(5000),"未收到安装器 ready");
+                Thread.Sleep(1700); // Keep the UI message queue stalled past the desktop approval deadline.
+                PumpUntil(delegate { return form.IsDisposed || !form.OperationBusy; });
+                Check(!form.IsDisposed && !File.Exists(approved) && !File.Exists(path) && !File.Exists(path+".handed-off") &&
+                    status.Text.Contains("重试") && download.Visible,"迟到的 UI 回调不得关闭窗口、批准安装或标记交接");
+                File.WriteAllText(Path.Combine(root,"early-exit"),"");
+                launching.Reset(); resume.Reset(); ready.Reset();
+                download.PerformClick(); PumpUntil(delegate { return launching.WaitOne(0); });
+                resume.Set();
+                Check(ready.WaitOne(5000),"提前退出夹具未就绪");
+                using(var child=Process.GetProcessById(Int32.Parse(File.ReadAllText(Path.Combine(root,"pid")))))
+                {
+                    Check(child.Handle!=IntPtr.Zero && child.MainModule.FileName==path,"未绑定本次安装器夹具");
+                    File.WriteAllText(Path.Combine(root,"stop"),"");
+                    Check(child.WaitForExit(5000) && child.ExitCode==4,"安装器未按约定提前退出");
+                }
+                PumpUntil(delegate { return form.IsDisposed || !form.OperationBusy; });
+                Check(!form.IsDisposed && !File.Exists(path) && !File.Exists(path+".handed-off") &&
+                    status.Text.Contains("重试") && download.Visible,"安装器提前退出后不得继续关闭窗口");
+                File.Delete(Path.Combine(root,"early-exit"));
+                download.PerformClick(); PumpUntil(delegate { return form.IsDisposed; });
+                Check(SpinWait.SpinUntil(()=>File.Exists(approved),5000) && File.ReadAllText(approved)==path &&
+                    File.Exists(path+".handed-off"),"重试时只有当前安装器可收到交接确认");
+            }
+        }
         private static void RunUpdateTests()
         {
             const string downloadUrl="https://github.com/Veiluna/codex-switch/releases/download/v0.4.7/CodexSwitch-Setup-0.4.7-x64.exe";
@@ -168,10 +270,10 @@ namespace CodexSwitch
             using(var started=new ManualResetEvent(false))
             using(var release=new ManualResetEvent(false))
             {
-                int checkCount=0, browserCount=0, uiThread=Thread.CurrentThread.ManagedThreadId;
+                int checkCount=0, downloads=0, handoffs=0, uiThread=Thread.CurrentThread.ManagedThreadId;
                 Thread checkThread=null;
-                string openedUrl=null;
-                bool browserUnavailable=false;
+                string installerPath=null;
+                bool backgroundDownload=false,backgroundLaunch=false,wasLocked=false,cancelled=false;
                 Func<ReleaseCheckResult> check=delegate {
                     checkThread=Thread.CurrentThread;
                     int request=Interlocked.Increment(ref checkCount);
@@ -184,19 +286,40 @@ namespace CodexSwitch
                     if(request==3) return new ReleaseCheckResult(ReleaseCheckStatus.Error,"0.4.6",null,null,"暂时无法连接更新服务，请稍后重试。");
                     if(request==4) throw new Exception("synthetic-sensitive-error");
                     if(request==6) return null;
-                    return new ReleaseCheckResult(ReleaseCheckStatus.UpdateAvailable,"0.4.6","0.4.7",downloadUrl,null);
+                    if(request==8) return new ReleaseCheckResult(ReleaseCheckStatus.UpdateAvailable,"0.4.6","0.4.7",downloadUrl,null);
+                    return new ReleaseCheckResult(ReleaseCheckStatus.UpdateAvailable,"0.4.6","0.4.7",downloadUrl,null,
+                        new ReleaseArtifact(new Version(0,4,7),"CodexSwitch-Setup-0.4.7-x64.exe",downloadUrl,100,"sha256:"+new string('a',64)));
                 };
-                Action<string> openBrowser=delegate(string url) {
-                    Check(Thread.CurrentThread.ManagedThreadId==uiThread,"下载动作未由界面线程触发");
-                    browserCount++;
-                    openedUrl=url;
-                    if(browserUnavailable) throw new Exception("synthetic-browser-error");
+                Func<ReleaseArtifact,Action<long,long>,CancellationToken,VerifiedInstaller> download=delegate(ReleaseArtifact asset,Action<long,long> progress,CancellationToken token) {
+                    backgroundDownload=Thread.CurrentThread.ManagedThreadId!=uiThread && asset.DownloadUrl==downloadUrl;
+                    int request=Interlocked.Increment(ref downloads);
+                    if(request==1)
+                    {
+                        progress(42,100);
+                        cancelled=token.WaitHandle.WaitOne(6000);
+                        // Even if verification finishes just as the user cancels, never launch.
+                        progress(100,100);
+                    }
+                    if(request==2) throw new IOException("synthetic-download-error");
+                    if(request==3) { progress(100,100); release.WaitOne(6000); }
+                    var installer=FakeInstaller(request==4);
+                    installerPath=installer.Path;
+                    return installer;
                 };
-                using(var form=new MainForm(fake,check,openBrowser))
+                Func<string,UpdateApproval> handoff=delegate(string path) {
+                    backgroundLaunch=Thread.CurrentThread.ManagedThreadId!=uiThread && path==installerPath;
+                    try { using(File.OpenWrite(path)) { } }
+                    catch(IOException) { wasLocked=true; }
+                    if(Interlocked.Increment(ref handoffs)==1) throw new TimeoutException("synthetic-handshake-error");
+                    release.WaitOne(6000);
+                    return new UpdateHandoff(AppDomain.CurrentDomain.BaseDirectory).Start(path);
+                };
+                using(var form=new MainForm(fake,check,download,handoff))
                 {
                     form.Show(); Application.DoEvents();
                     var checkButton=(Button)form.Controls.Find("CheckUpdateButton",true)[0];
                     var downloadButton=(Button)form.Controls.Find("DownloadUpdateButton",true)[0];
+                    var cancelButton=(Button)form.Controls.Find("CancelUpdateButton",true)[0];
                     var status=(Label)form.Controls.Find("UpdateStatus",true)[0];
                     Check(checkButton.Visible && checkButton.TabStop && checkButton.Text=="检查更新" && checkButton.AccessibleName=="检查更新","检查更新应为可使用键盘访问的独立按钮");
                     Check(checkButton.Parent!=form.RefreshButton.Parent && checkButton.FindForm()==form,"检查更新与搜索框的刷新按钮混用");
@@ -204,7 +327,7 @@ namespace CodexSwitch
                     Check(checkButton.Parent==brand.Parent && checkButton.Left>=brand.Right && brand.Width>=brand.PreferredWidth,"检查更新应在品牌行右侧且不截断品牌标题");
                     form.SearchBox.Text="update"; form.SelectEntry("update-target");
                     form.RefreshButton.PerformClick(); RaiseActivated(form);
-                    Check(checkCount==0 && browserCount==0 && !status.Visible && !downloadButton.Visible,"启动、刷新账号或激活窗口不得自动检查更新");
+                    Check(checkCount==0 && downloads==0 && !status.Visible && !downloadButton.Visible && !cancelButton.Visible,"启动、刷新账号或激活窗口不得自动检查更新");
                     string accountStatus=form.StatusText;
                     int reads=fake.ListCount;
                     var selected=form.SelectedEntry;
@@ -220,9 +343,9 @@ namespace CodexSwitch
                         release.Set();
                         Check(checkThread.Join(6000),"更新检查线程没有结束");
                         Application.DoEvents();
-                        Check(!form.Visible && form.TrayIcon.Visible && browserCount==0,"完成更新检查不应恢复托盘窗口或打开浏览器");
+                        Check(!form.Visible && form.TrayIcon.Visible && downloads==0,"完成更新检查不应恢复托盘窗口或开始下载");
                         form.TrayIcon.ContextMenuStrip.Items[0].PerformClick(); Application.DoEvents();
-                        Check(checkButton.Enabled && downloadButton.Visible && downloadButton.Text=="下载安装包" &&
+                        Check(checkButton.Enabled && downloadButton.Visible && downloadButton.Text=="立即更新" && downloadButton.AccessibleName=="立即更新" &&
                             status.Text.Contains("当前版本 0.4.6") && status.Text.Contains("最新版本 0.4.7"),"发现更新应显示两个版本和独立下载按钮");
                         Check(form.StatusText==accountStatus && form.SearchBox.Text=="update" && Object.ReferenceEquals(selected,form.SelectedEntry) && fake.ListCount==reads,
                             "更新检查或托盘往返改变了账号选择、搜索、操作状态或读取次数");
@@ -234,11 +357,30 @@ namespace CodexSwitch
                             form.AccountList.Height>=form.AccountList.ItemHeight*2,"最小窗口应完整显示更新状态、下载按钮和账号列表");
                         string artifact=Environment.GetEnvironmentVariable("CODEX_SWITCH_UI_ARTIFACT");
                         if(!String.IsNullOrEmpty(artifact)) Capture(form,ArtifactPath(artifact,"-update"));
-                        browserUnavailable=true; downloadButton.PerformClick();
-                        Check(browserCount==1 && openedUrl==downloadUrl && downloadButton.Visible &&
-                            status.Text.Contains("无法打开浏览器") && !status.Text.Contains("synthetic-browser-error"),"浏览器启动失败应保留版本和重试入口，隐藏异常细节");
-                        browserUnavailable=false; downloadButton.PerformClick();
-                        Check(browserCount==2 && openedUrl==downloadUrl && !status.Text.Contains("无法打开浏览器"),"明确点击下载时应将校验的链接交给浏览器");
+                        fake.DelaySwitch=true; form.InvokeSelectedAccount();
+                        downloadButton.PerformClick();
+                        Check(!downloadButton.Enabled && downloads==0,"账号切换期间不得更新");
+                        fake.Release.Set(); PumpUntil(delegate { return !form.OperationBusy; });
+                        downloadButton.PerformClick(); downloadButton.PerformClick(); checkButton.PerformClick();
+                        PumpUntil(delegate { return status.Text.Contains("42%"); });
+                        form.InvokeSelectedAccount(); form.DeleteSelectedAccount();
+                        Check(backgroundDownload && downloads==1 && checkCount==1 && cancelButton.Visible && form.OperationBusy &&
+                            !form.RefreshButton.Enabled && !form.AccountList.Enabled && !form.Controls.Find("SaveButton",true)[0].Enabled &&
+                            fake.SwitchCount==1 && fake.DeleteCount==0,"下载期间必须阻止重复更新、切换及其他账号操作");
+                        if(!String.IsNullOrEmpty(artifact)) Capture(form,ArtifactPath(artifact,"-downloading"));
+                        cancelButton.PerformClick();
+                        PumpUntil(delegate { return !form.OperationBusy; });
+                        Check(cancelled && handoffs==0 && installerPath!=null && !File.Exists(installerPath) && status.Text.Contains("已取消") &&
+                            downloadButton.Visible && form.RefreshButton.Enabled,"取消后迟到的下载结果不得启动安装器或保留文件");
+                        downloadButton.PerformClick(); PumpUntil(delegate { return !form.OperationBusy; });
+                        Check(handoffs==0 && status.Text.Contains("重试") && status.Text.Contains("当前版本 0.4.6") &&
+                            !status.Text.Contains("synthetic") && downloadButton.Visible,"下载失败应隐藏异常细节并恢复重试");
+                        release.Reset(); downloadButton.PerformClick();
+                        PumpUntil(delegate { return status.Text.Contains("校验"); });
+                        Check(handoffs==0 && form.OperationBusy,"校验完成前不得启动安装器");
+                        release.Set(); PumpUntil(delegate { return !form.OperationBusy; });
+                        Check(handoffs==1 && backgroundLaunch && wasLocked && !File.Exists(installerPath) && !form.IsDisposed &&
+                            status.Text.Contains("重试") && !status.Text.Contains("synthetic") && downloadButton.Visible,"握手失败必须保留旧窗口及重试入口");
 
                         checkButton.PerformClick();
                         Check(!downloadButton.Visible,"再次检查应立即隐藏旧下载入口");
@@ -252,11 +394,20 @@ namespace CodexSwitch
                             "当前版本 "+ReleaseCheck.CurrentVersion+Environment.NewLine+"最新版本 未知";
                         Check(!downloadButton.Visible && status.Text==unexpectedError,"意外异常应显示可重试的通用错误、保留当前版本并将最新版本显示为未知");
                         checkButton.PerformClick(); PumpUntil(delegate { return checkButton.Enabled; });
-                        Check(checkCount==5 && downloadButton.Visible && browserCount==2,"失败后的重试应恢复下载入口且不得自动打开浏览器");
+                        Check(checkCount==5 && downloadButton.Visible && downloads==3,"失败后的重试应恢复下载入口且不得自动开始下载");
                         checkButton.PerformClick(); PumpUntil(delegate { return checkButton.Enabled; });
                         Check(!downloadButton.Visible && status.Text==unexpectedError,"空结果应隐藏旧下载入口、显示可重试的通用错误并保留当前版本");
                         checkButton.PerformClick(); PumpUntil(delegate { return checkButton.Enabled; });
-                        Check(checkCount==7 && downloadButton.Visible && browserCount==2,"空结果后的重试应恢复下载入口且不得自动打开浏览器");
+                        Check(checkCount==7 && downloadButton.Visible && downloads==3,"空结果后的重试应恢复下载入口且不得自动开始下载");
+                        checkButton.PerformClick(); PumpUntil(delegate { return checkButton.Enabled; });
+                        Check(!downloadButton.Visible && status.Text.Contains("校验") && status.Text.Contains("最新版本 0.4.7"),"缺少校验信息时只显示版本和重试提示");
+                        checkButton.PerformClick(); PumpUntil(delegate { return checkButton.Enabled; });
+                        release.Reset(); downloadButton.PerformClick();
+                        PumpUntil(delegate { return handoffs==2; });
+                        form.Close();
+                        Check(!form.IsDisposed && form.OperationBusy && !cancelButton.Visible && status.Text.Contains("安装器"),"安装器确认就绪前禁止关闭或重复取消");
+                        release.Set(); PumpUntil(delegate { return form.IsDisposed; });
+                        Check(downloads==4 && handoffs==2 && File.Exists(installerPath+".handed-off"),"安装器确认就绪后应标记交接并退出");
                     }
                     finally { release.Set(); }
                 }
@@ -272,7 +423,7 @@ namespace CodexSwitch
                         started.Set();
                         release.WaitOne(6000);
                         return new ReleaseCheckResult(ReleaseCheckStatus.UpdateAvailable,"0.4.6","0.4.7",downloadUrl,null);
-                    },delegate { downloadRequested=true; }))
+                      },delegate { downloadRequested=true; return null; },delegate { downloadRequested=true; return null; }))
                 {
                     form.Show(); Application.DoEvents();
                     ((Button)form.Controls.Find("CheckUpdateButton",true)[0]).PerformClick();
@@ -285,14 +436,14 @@ namespace CodexSwitch
                     finally { release.Set(); }
                     Check(checkThread.Join(6000),"窗口关闭后，检查线程没有结束");
                     Application.DoEvents();
-                    Check(!downloadRequested,"窗口关闭后的结果不得打开浏览器");
+                    Check(!downloadRequested,"窗口关闭后的结果不得安装");
                 }
             }
         }
         private static void RunTrayTests()
         {
             var fake=new FakeService { Entries=new[]{Entry("tray-current",true,true),Entry("tray-target",false,true)} };
-            using(var form=new MainForm(fake))
+            using(var form=AccountsForm(fake))
             {
                 form.Show(); Application.DoEvents();
                 var tray=form.TrayIcon; var menu=tray.ContextMenuStrip; IntPtr handle=form.Handle;
@@ -327,7 +478,7 @@ namespace CodexSwitch
                 form.WindowState=FormWindowState.Minimized; Application.DoEvents(); menu.Items[1].PerformClick(); Application.DoEvents();
                 Check(form.IsDisposed && !tray.Visible && menu.IsDisposed,"托盘退出未关闭窗口并释放通知图标和菜单");
             }
-            using(var form=new MainForm(new FakeService { Entries=new[]{Entry("close-current",true,true)} }))
+            using(var form=AccountsForm(new FakeService { Entries=new[]{Entry("close-current",true,true)} }))
             {
                 form.Show(); Application.DoEvents(); var tray=form.TrayIcon; var menu=tray.ContextMenuStrip;
                 form.Close(); Application.DoEvents();
@@ -335,12 +486,14 @@ namespace CodexSwitch
             }
         }
         [STAThread]
-        private static int Main()
+        private static int Main(string[] args)
         {
             try
             {
+                if(args.Length!=0) return InstallerFixture(args);
                 Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
                 Control.CheckForIllegalCrossThreadCalls = true;
+                RunHandoffTests();
                 RunSwitchApprovalTests();
                 RunUpdateTests();
                 RunTrayTests();
@@ -353,7 +506,7 @@ namespace CodexSwitch
                 timed.CapturedAtUtc=quotaNow.AddHours(-1); timed.QuotaSummary="Credits 余额：12.50";
                 timed.Windows=new[]{new QuotaWindow { LimitWindowSeconds=18000, UsedPercent=64, ResetAtUtc=quotaNow.AddHours(2).AddMinutes(30) },
                     new QuotaWindow { LimitWindowSeconds=604800, UsedPercent=28, ResetAtUtc=quotaNow.AddHours(26).AddMinutes(30) }};
-                using(var minuteForm=new MainForm(new FakeService { Entries=new[]{timed} }))
+                using(var minuteForm=AccountsForm(new FakeService { Entries=new[]{timed} }))
                 {
                     minuteForm.Show(); Application.DoEvents(); minuteForm.UpdateReminders(quotaNow);
                     Check(minuteForm.QuotaText.Text.IndexOf("周额度",StringComparison.Ordinal)<minuteForm.QuotaText.Text.IndexOf("5 小时额度",StringComparison.Ordinal) && minuteForm.QuotaText.Text.Contains("01天02小时30分钟"),"桌面必须周优先、5小时第二且倒计时显示天小时分钟");
@@ -369,7 +522,7 @@ namespace CodexSwitch
                 }
                 var workspaceTarget=Entry("目标工作区",false,true); workspaceTarget.UserId="fixture-user"; workspaceTarget.AccountId="workspace-target";
                 var workspaceFixture=new FakeService { Entries=new[]{current,workspaceTarget}, SwitchResult=new OperationResult(false,"WorkspaceSelectionRequired","请在 Codex 桌面端选择目标工作区。","fixture-user","workspace-target") };
-                using(var workspaceForm=new MainForm(workspaceFixture))
+                using(var workspaceForm=AccountsForm(workspaceFixture))
                 {
                     workspaceForm.Show(); Application.DoEvents(); int ordinaryReads=workspaceFixture.ListCount;
                     RaiseActivated(workspaceForm); Check(workspaceFixture.ListCount==ordinaryReads,"普通激活不得强制重读账号列表");
@@ -403,7 +556,7 @@ namespace CodexSwitch
                     workspaceForm.Close(); Application.DoEvents();
                 }
                 var unreadableFixture=new FakeService { Entries=new[]{beta}, CurrentReadFailed=true };
-                using(var unreadable=new MainForm(unreadableFixture))
+                using(var unreadable=AccountsForm(unreadableFixture))
                 {
                     unreadable.Show(); Application.DoEvents();
                     Check(unreadable.CurrentText=="无法识别当前登录","初启活动登录不可读时误报未登录");
@@ -414,7 +567,7 @@ namespace CodexSwitch
                     Check(unreadable.CurrentText=="未登录","刷新后未重新读取当前登录失败状态");
                     unreadable.Close(); Application.DoEvents();
                 }
-                using(var unreadableEmpty=new MainForm(new FakeService { Entries=new CatalogEntry[0], CurrentReadFailed=true }))
+                using(var unreadableEmpty=AccountsForm(new FakeService { Entries=new CatalogEntry[0], CurrentReadFailed=true }))
                 {
                     unreadableEmpty.Show(); Application.DoEvents();
                     Check(unreadableEmpty.DetailName.Text=="无法识别当前登录","无存档时当前读取失败仍显示未登录引导");
@@ -424,7 +577,7 @@ namespace CodexSwitch
                 beta.CapturedAtUtc = DateTimeOffset.UtcNow.AddHours(-2); beta.SnapshotFailure = "最近更新失败（测试）";
                 beta.Windows = new[] { new QuotaWindow { Label="5小时窗口", Exhausted=true, ResetAtUtc=DateTimeOffset.UtcNow.AddSeconds(30) }, new QuotaWindow { Label="周窗口", ResetAtUtc=DateTimeOffset.UtcNow.AddDays(1) } };
                 var fake = new FakeService { Entries = new[] { current, beta, Entry(longName,false,true) } };
-                using (var form = new MainForm(fake))
+                using (var form = AccountsForm(fake))
                 {
                     form.Show(); Application.DoEvents();
                     foreach(string name in new[]{"DetailNameLabel","AccountDetails","QuotaText"})

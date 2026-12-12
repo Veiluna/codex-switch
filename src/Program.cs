@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace CodexSwitch
@@ -20,6 +21,10 @@ namespace CodexSwitch
                 else if (args.Length != 0) throw new ArgumentException();
                 if (!Path.IsPathRooted(root)) throw new ArgumentException();
                 root = Path.GetFullPath(root);
+                ThreadPool.QueueUserWorkItem(delegate {
+                    try { ReleaseDownloader.CleanupHandedOff(); }
+                    catch { } // Cache maintenance must never prevent opening the desktop.
+                });
                 using (var form = new MainForm(root)) Application.Run(form);
                 return 0;
             }

@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -90,6 +91,7 @@ namespace CodexSwitch.Setup
         // A running uninstall helper is renamed to this unique cache filename. Only
         // this obsolete instance is retained without any deferred deletion process.
         internal string RetainedHelperPath { get; private set; }
+        internal string UpdateCleanupWarning { get; private set; }
         internal InstallService() : this(InstallConfiguration.Default()) { }
         internal InstallService(InstallConfiguration configuration)
         {
@@ -108,6 +110,11 @@ namespace CodexSwitch.Setup
         internal void Install(InstallComponents components) { Execute(false, components, null); }
         internal void Install(InstallComponents components, string directory) { Execute(false, components, directory); }
         internal void Uninstall() { Execute(true, null, null); }
+        internal void Update(string desktop, Action waitForDesktop)
+        {
+            if (String.IsNullOrEmpty(desktop) || waitForDesktop == null) throw new ArgumentException("更新参数无效。");
+            Execute(false, null, null, desktop, waitForDesktop);
+        }
 
         private string FindInstalledDirectory()
         {
@@ -165,7 +172,7 @@ namespace CodexSwitch.Setup
         {
             return name == "uninstall.exe" || (components & (name == "CodexSwitch.exe" ? InstallComponents.Desktop : InstallComponents.Cli)) != 0;
         }
-        private void Execute(bool uninstall, InstallComponents? requested, string directory)
+        private void Execute(bool uninstall, InstallComponents? requested, string directory, string updateDesktop = null, Action waitForDesktop = null)
         {
             bool acquired = false;
             try {
@@ -175,7 +182,7 @@ namespace CodexSwitch.Setup
                 using (Mutex mutex = new Mutex(false, configuration.MutexName)) {
                     try { acquired = mutex.WaitOne(0); } catch (AbandonedMutexException) { acquired = true; }
                     if (!acquired) throw new InvalidOperationException("另一个安装或卸载操作正在进行，请等待完成后重试。");
-                    try { ExecuteLocked(uninstall, requested, directory); }
+                    try { ExecuteLocked(uninstall, requested, directory, updateDesktop, waitForDesktop); }
                     finally { mutex.ReleaseMutex(); }
                 }
             } catch (Exception error) {
@@ -184,8 +191,9 @@ namespace CodexSwitch.Setup
             }
         }
 
-        private void ExecuteLocked(bool uninstall, InstallComponents? requested, string directory)
+        private void ExecuteLocked(bool uninstall, InstallComponents? requested, string directory, string updateDesktop, Action waitForDesktop)
         {
+            UpdateCleanupWarning = null;
             CheckLegacy();
             string sourceDirectory = FindInstalledDirectory();
             string installDirectory = directory == null ? sourceDirectory : CanonicalDirectory(directory);
@@ -206,6 +214,25 @@ namespace CodexSwitch.Setup
                 (registration.Exists && (!(registration.Value("InstallLocation") is string) || !SameDirectory((string)registration.Value("InstallLocation"), sourceDirectory)))))
                 throw new InvalidOperationException("安装归属路径与卸载登记冲突，已停止操作以保护现有文件。");
             if (uninstall && oldState == null) return;
+            if (updateDesktop != null) {
+                if (oldState == null || !registration.Exists || (oldState.Components & InstallComponents.Desktop) == 0 ||
+                    !String.Equals(Path.Combine(sourceDirectory, "CodexSwitch.exe"), updateDesktop, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("此桌面程序不属于当前已登记的安装，无法自动更新。");
+                if (configuration.Version.CompareTo(oldState.Version) <= 0)
+                    throw new InvalidOperationException("安装包版本须高于已安装版本。");
+                if (!Object.Equals(registration.Value("DisplayVersion"), oldState.Version.ToString(3)) ||
+                    (registration.Value("InstalledComponents") != null && !Object.Equals(registration.Value("InstalledComponents"), ComponentText(oldState.Components))))
+                    throw new InvalidOperationException("版本或组件登记与安装归属记录不一致。");
+                using (var image = File.OpenRead(updateDesktop)) {
+                    if (Hash(image) != oldState.Hashes["CodexSwitch.exe"])
+                        throw new InvalidOperationException("已安装的桌面程序与归属记录不一致。");
+                }
+                waitForDesktop();
+                ValidateRoot(sourceDirectory);
+                if (!registration.Same(RegistrySnapshot.Read(configuration.UninstallKey, RegistrationNames)) ||
+                    !File.Exists(statePath) || Hash(File.ReadAllBytes(statePath)) != Hash(stateBytes))
+                    throw new InvalidOperationException("等待退出期间安装记录已改变，请重新检查更新。");
+            }
             if (!uninstall && oldState != null && oldState.Version.CompareTo(configuration.Version) > 0)
                 throw new InvalidOperationException("已安装较新版本，请使用同版或更新的安装程序。");
 
@@ -317,7 +344,16 @@ namespace CodexSwitch.Setup
                         registrationWritten = RegistrySnapshot.Read(configuration.UninstallKey, RegistrationNames);
                         Fault("registration");
                     }
-                    files.Commit(configuration.Fault);
+                    // Once the transaction commits, a stale backup must not prevent
+                    // verification and restart of the installed desktop.
+                    bool cleaned;
+                    try { cleaned = files.Commit(configuration.Fault); }
+                    catch (Exception) {
+                        if (updateDesktop == null || !files.IsCommitted) throw;
+                        cleaned = false;
+                    }
+                    if (updateDesktop != null && !cleaned)
+                        UpdateCleanupWarning = "更新已安装，部分旧备份未清理。";
                     RetainedHelperPath = files.RetainedHelperPath;
                 } catch (Exception failure) {
                     if (files.IsCommitted) throw new InvalidOperationException("操作已提交，但旧缓存清理未完成；请保留安装目录和缓存后重试。", failure);
@@ -350,6 +386,17 @@ namespace CodexSwitch.Setup
             // only the persisted application-directory ownership decides cleanup.
             if (!desktop && !SameDirectory(shortcutDirectory,sourceDirectory) && !SameDirectory(shortcutDirectory,installDirectory)) TryRemoveEmpty(shortcutDirectory);
             if (configuration.BroadcastEnvironment) NotifyEnvironment();
+            if (updateDesktop != null) {
+                try {
+                    ValidateRoot(installDirectory);
+                    using (var image = File.OpenRead(updateDesktop)) {
+                        if (Hash(image) != next.Hashes["CodexSwitch.exe"]) throw new IOException();
+                        using (Process.Start(new ProcessStartInfo(updateDesktop) { UseShellExecute = false, WorkingDirectory = installDirectory })) { }
+                    }
+                } catch (Exception error) {
+                    throw new InstallFailure("更新已安装，但桌面程序未能自动启动。请手动打开 " + updateDesktop, error);
+                }
+            }
         }
 
         private void Fault(string point) { if (configuration.Fault != null) configuration.Fault(point); }
@@ -764,10 +811,11 @@ namespace CodexSwitch.Setup
                 RenameOwnedFile(entry.OldLock, entry.Backup);
                 entry.Changed = true;
             }
-            internal void Commit(Action<string> fault)
+            internal bool Commit(Action<string> fault)
             {
                 // No destructive cleanup occurs until all replacements and registry writes succeeded.
                 completed = true;
+                bool cleaned = true;
                 foreach (Entry entry in entries) {
                     try {
                         if (entry.Backup != null) {
@@ -776,12 +824,13 @@ namespace CodexSwitch.Setup
                             // backup on failure; never undo the committed PATH/registration.
                             else { if (fault != null) fault("cleanup"); RemoveOwnedFile(entry.OldLock); }
                         }
-                    } catch (Exception) { }
+                    } catch (Exception) { cleaned = false; }
                     finally {
-                        try { if (entry.OldLock != null) entry.OldLock.Dispose(); } catch (IOException) { } finally { entry.OldLock = null; }
-                        try { if (entry.NewLock != null) entry.NewLock.Dispose(); } catch (IOException) { } finally { entry.NewLock = null; }
+                        try { if (entry.OldLock != null) entry.OldLock.Dispose(); } catch (IOException) { cleaned = false; } finally { entry.OldLock = null; }
+                        try { if (entry.NewLock != null) entry.NewLock.Dispose(); } catch (IOException) { cleaned = false; } finally { entry.NewLock = null; }
                     }
                 }
+                return cleaned;
             }
             internal void Rollback()
             {

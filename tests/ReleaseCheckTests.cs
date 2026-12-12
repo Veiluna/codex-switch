@@ -1,7 +1,13 @@
 using System;
+using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Net;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
+using System.Threading;
 
 namespace CodexSwitch
 {
@@ -9,6 +15,8 @@ namespace CodexSwitch
     {
         private const string Installer = "CodexSwitch-Setup-0.4.10-x64.exe";
         private const string Download = "https://github.com/Veiluna/codex-switch/releases/download/v0.4.10/" + Installer;
+        private const string Storage = "https://release-assets.githubusercontent.com/github-production-release-asset/example?signature=fictional";
+        private const string Digest = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         private static readonly Version Installed = new Version(0, 4, 9, 123);
         private static int assertions;
 
@@ -16,13 +24,24 @@ namespace CodexSwitch
         {
             try
             {
-                if (args.Length == 1 && args[0] == "--live") return SmokeTest();
+                if (args.Length == 2 && args[0] == "--live") return SmokeTest(args[1]);
+                if (args.Length == 2 && args[0] == "--fixture")
+                {
+                    using (EventWaitHandle stop = EventWaitHandle.OpenExisting(args[1]))
+                        return stop.WaitOne(15000) ? 0 : 1;
+                }
                 VerifyVersions();
                 VerifyReleaseMetadata();
                 VerifyEscapedKeys();
                 VerifyAssets();
                 VerifyTransport();
                 VerifyRateLimitFallback();
+                VerifyArtifact();
+                VerifyDownload(args[0]);
+                VerifyHandoff(args[0]);
+                VerifyCachePermissions(args[0]);
+                VerifyCacheDescriptors();
+                if (args.Length == 2) VerifyLinkedCache(args[1]);
                 Console.WriteLine("Release check passed ({0} assertions).", assertions);
                 return 0;
             }
@@ -31,6 +50,225 @@ namespace CodexSwitch
                 Console.Error.WriteLine(error.Message);
                 return 1;
             }
+        }
+
+        private static void VerifyArtifact()
+        {
+            string asset = Asset(Installer, "uploaded", Download);
+            ReleaseCheckResult result = Check(Release("[" + WithIntegrity(asset, "3", "\"" + Digest + "\"") + "]"));
+            Assert(result.Artifact != null && result.Artifact.FileName == Installer && result.Artifact.DownloadUrl == Download && result.Artifact.Size == 3,
+                "Expose a download artifact only after validating release asset integrity metadata.");
+            Assert(Check(Release("[" + WithIntegrity(asset, "3", "\"" + Digest + "\"") + "]"), new Version(0, 4, 10)).Artifact == null,
+                "Do not expose an installable artifact for a non-update.");
+            Assert(Check(Release("[" + WithIntegrity(asset, "134217728", "\"" + Digest + "\"") + "]")).Artifact.Size == 134217728,
+                "Accept the maximum allowed installer size.");
+
+            foreach (string size in new[] { "0", "-1", "134217729", "9223372036854775808", "3.0", "3e0", "\"3\"", "null", "2,\"size\":3" })
+                AssertDiscoveryOnly(Check(Release("[" + WithIntegrity(asset, size, "\"" + Digest + "\"") + "]")));
+            foreach (string digest in new[] { "null", "false", "\"\"", "\"" + Digest.Substring(0, Digest.Length - 1) + "\"",
+                "\"sha512:" + Digest.Substring(7) + "\"", "\"" + Digest + "\\n\"", "\"" + Digest.Replace('b', 'z') + "\"", "null,\"digest\":\"" + Digest + "\"" })
+                AssertDiscoveryOnly(Check(Release("[" + WithIntegrity(asset, "3", digest) + "]")));
+            AssertDiscoveryOnly(Check(ValidRelease()));
+            ReleaseCheckResult fallback = ReleaseCheck.Check(Installed, request => request.Method == "GET"
+                ? new ReleaseHttpResponse(429, null, null)
+                : new ReleaseHttpResponse(302, request.Address.AbsoluteUri == Download ? Storage : "https://github.com/Veiluna/codex-switch/releases/tag/v0.4.10", null));
+            AssertDiscoveryOnly(fallback);
+        }
+
+        private static void AssertDiscoveryOnly(ReleaseCheckResult result)
+        {
+            Assert(result.Status == ReleaseCheckStatus.UpdateAvailable && result.LatestVersion == "0.4.10" && result.Artifact == null,
+                "Missing or invalid integrity metadata permits version discovery only.");
+        }
+
+        private static void VerifyDownload(string cache)
+        {
+            string asset = WithIntegrity(Asset(Installer, "uploaded", Download), "3", "\"" + Digest + "\"");
+            ReleaseArtifact artifact = Check(Release("[" + asset + "]")).Artifact;
+            int requests = 0;
+            Func<HttpWebRequest, ReleaseDownloadResponse> good = request =>
+            {
+                requests++;
+                Assert(request.Method == "GET" && !request.AllowAutoRedirect && request.Credentials == null && !request.UseDefaultCredentials &&
+                    request.Headers["Authorization"] == null && request.CookieContainer == null, "Download with anonymous GET and manual redirects.");
+                if (request.Address.AbsoluteUri == Download) return new ReleaseDownloadResponse(302, Storage, 0, null);
+                Assert(request.Address.AbsoluteUri == Storage, "Follow only the validated storage redirect.");
+                return new ReleaseDownloadResponse(200, null, 3, new MemoryStream(Encode("abc")));
+            };
+            string path;
+            long progress = -1;
+            using (VerifiedInstaller installer = ReleaseDownloader.Download(artifact, (received, total) =>
+            {
+                Assert(received >= progress && total == 3 && received <= total, "Report monotonic progress against verified metadata size.");
+                progress = received;
+            }, CancellationToken.None, cache, good))
+            {
+                path = installer.Path;
+                Assert(requests == 2 && progress == 3 && File.ReadAllText(path) == "abc", "Return the complete verified installer with one redirect.");
+                Expect<IOException>(() => File.WriteAllText(path, "tamper"));
+                Expect<IOException>(() => File.Delete(path));
+            }
+            Assert(!File.Exists(path), "Delete an unlaunched verified installer when released.");
+
+            foreach (var response in new[] { new ReleaseDownloadResponse(302, Storage, 0, null),
+                new ReleaseDownloadResponse(206, null, 3, new MemoryStream(Encode("abc"))),
+                new ReleaseDownloadResponse(200, null, 4, new MemoryStream(Encode("abc"))),
+                new ReleaseDownloadResponse(200, null, -1, new MemoryStream(Encode("ab"))),
+                new ReleaseDownloadResponse(200, null, -1, new MemoryStream(Encode("abcd"))) })
+            {
+                Expect<IOException>(() => ReleaseDownloader.Download(artifact, null, CancellationToken.None, cache, request =>
+                    request.Address.AbsoluteUri == Download ? new ReleaseDownloadResponse(302, Storage, 0, null) : response));
+                Assert(Directory.GetFileSystemEntries(cache).Length == 0, "Failed downloads leave no installer files.");
+            }
+            bool verifying = false;
+            Expect<IOException>(() => ReleaseDownloader.Download(artifact, (received, total) => verifying = received == total, CancellationToken.None, cache, request =>
+                request.Address.AbsoluteUri == Download ? new ReleaseDownloadResponse(302, Storage, 0, null) :
+                new ReleaseDownloadResponse(200, null, 3, new MemoryStream(Encode("bad")))));
+            Assert(verifying && Directory.GetFileSystemEntries(cache).Length == 0, "Report verification before rejecting a digest mismatch and remove the rejected file.");
+            foreach (string redirect in new[] { null, "https://example.invalid/asset", Storage.Replace("https://", "http://"),
+                Storage.Replace(".com/", ".com:443/"), Storage + "#fragment", Storage.Replace(".com/", ".com.example.invalid/") })
+            {
+                requests = 0;
+                Expect<IOException>(() => ReleaseDownloader.Download(artifact, null, CancellationToken.None, cache, request =>
+                {
+                    requests++;
+                    return new ReleaseDownloadResponse(302, redirect, 0, null);
+                }));
+                Assert(requests == 1, "Reject an untrusted redirect before requesting it.");
+            }
+            using (var cancellation = new CancellationTokenSource())
+            {
+                Expect<OperationCanceledException>(() => ReleaseDownloader.Download(artifact, (received, total) => cancellation.Cancel(), cancellation.Token, cache, good));
+                Assert(Directory.GetFileSystemEntries(cache).Length == 0, "Cancellation removes a partial download.");
+            }
+            Expect<IOException>(() => ReleaseDownloader.Download(artifact, null, CancellationToken.None, cache, request =>
+            {
+                throw new WebException("fictional URL with signed query", WebExceptionStatus.Timeout);
+            }));
+            using (VerifiedInstaller installer = ReleaseDownloader.Download(artifact, null, CancellationToken.None, cache, good))
+            {
+                path = installer.Path;
+                installer.MarkHandedOff();
+                ReleaseDownloader.CleanupHandedOff(cache);
+                Assert(File.Exists(path), "Cleanup skips a locked verified installer.");
+            }
+            Assert(File.Exists(path), "Leave a handed-off installer available to its process.");
+            string unrelated = Path.Combine(cache, "other.exe");
+            File.WriteAllText(unrelated, "keep");
+            ReleaseDownloader.CleanupHandedOff(cache);
+            Assert(!File.Exists(path) && File.Exists(unrelated), "Cleanup removes only the released installer with its marker.");
+        }
+
+        private static void VerifyHandoff(string cache)
+        {
+            byte[] fixture = File.ReadAllBytes(typeof(ReleaseCheckTests).Assembly.Location);
+            string digest;
+            using (var hash = SHA256.Create()) digest = "sha256:" + BitConverter.ToString(hash.ComputeHash(fixture)).Replace("-", "");
+            string asset = WithIntegrity(Asset(Installer, "uploaded", Download), fixture.Length.ToString(CultureInfo.InvariantCulture), "\"" + digest + "\"");
+            ReleaseArtifact artifact = Check(Release("[" + asset + "]")).Artifact;
+            string stopEvent = "CodexSwitch-ReleaseFixture-" + Guid.NewGuid().ToString("N");
+            string path = null;
+            Process child = null;
+            using (var stop = new EventWaitHandle(false, EventResetMode.ManualReset, stopEvent))
+            {
+                try
+                {
+                    using (VerifiedInstaller installer = ReleaseDownloader.Download(artifact, null, CancellationToken.None, cache, request =>
+                        request.Address.AbsoluteUri == Download ? new ReleaseDownloadResponse(302, Storage, 0, null) :
+                        new ReleaseDownloadResponse(200, null, fixture.Length, new MemoryStream(fixture))))
+                    {
+                        path = installer.Path;
+                        child = Process.Start(new ProcessStartInfo(path, "--fixture " + stopEvent) { UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden });
+                        Assert(child != null, "Windows starts the test executable while its verified handle denies writes and deletion.");
+                        installer.MarkHandedOff();
+                    }
+                    ReleaseDownloader.CleanupHandedOff(cache);
+                    Assert(File.Exists(path) && !child.HasExited, "Cleanup skips a running executable after its verified handle is released.");
+                }
+                finally
+                {
+                    stop.Set();
+                    if (child != null)
+                    {
+                        using (child) Assert(child.WaitForExit(15000) && child.ExitCode == 0, "The test executable exits normally.");
+                    }
+                }
+            }
+            ReleaseDownloader.CleanupHandedOff(cache);
+            Assert(!File.Exists(path), "Cleanup removes an installer once the executable exits.");
+        }
+
+        private static void VerifyCachePermissions(string privateCache)
+        {
+            string parent = Path.GetDirectoryName(privateCache);
+            string readable = Path.Combine(parent, "readable cache");
+            string cache = Path.Combine(parent, "writable cache");
+            var outsider = new SecurityIdentifier("S-1-5-21-111111111-222222222-333333333-1001");
+            var admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            var permissions = Directory.GetAccessControl(privateCache, AccessControlSections.Access);
+            permissions.AddAccessRule(new FileSystemAccessRule(admins, FileSystemRights.FullControl, AccessControlType.Allow));
+            permissions.AddAccessRule(new FileSystemAccessRule(outsider, FileSystemRights.ReadAndExecute, AccessControlType.Allow));
+            Directory.CreateDirectory(readable, permissions);
+            using (ReleaseCache.Open(readable, false)) { }
+
+            permissions.AddAccessRule(new FileSystemAccessRule(outsider, FileSystemRights.CreateFiles, AccessControlType.Allow));
+            Directory.CreateDirectory(cache, permissions);
+            string path = Path.Combine(cache, Guid.NewGuid().ToString("N") + "-" + Installer);
+            string marker = path + ".handed-off";
+            File.WriteAllText(path, "keep");
+            File.WriteAllText(marker, "marker");
+            const AccessControlSections sections = AccessControlSections.Owner | AccessControlSections.Access;
+            string original = Directory.GetAccessControl(cache).GetSecurityDescriptorSddlForm(sections);
+            Assert(original.Contains(outsider.Value), "The test environment did not persist the fixture's ACL.");
+            string asset = WithIntegrity(Asset(Installer, "uploaded", Download), "3", "\"" + Digest + "\"");
+            ReleaseArtifact artifact = Check(Release("[" + asset + "]")).Artifact;
+            Expect<IOException>(() => ReleaseDownloader.Download(artifact, null, CancellationToken.None, cache, request =>
+            {
+                throw new InvalidOperationException("A writable cache must be rejected before the first request.");
+            }));
+            Expect<IOException>(() => ReleaseDownloader.CleanupHandedOff(cache));
+            Assert(Directory.GetAccessControl(cache).GetSecurityDescriptorSddlForm(sections) == original &&
+                Directory.GetFileSystemEntries(cache).Length == 2 && File.ReadAllText(path) == "keep" && File.ReadAllText(marker) == "marker",
+                "Reject unsafe cache permissions without changing the ACL or touching the marked installer.");
+        }
+
+        private static void VerifyCacheDescriptors()
+        {
+            var user = new SecurityIdentifier("S-1-5-21-111111111-222222222-333333333-1002");
+            string acl = "D:P(A;OICI;FA;;;" + user + ")(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+            foreach (string owner in new[] { user.Value, "SY", "BA" })
+                Assert(ReleaseCache.HasSafePermissions(new RawSecurityDescriptor("O:" + owner + acl), user),
+                    "Allow the current user, SYSTEM and built-in administrators as owners and writers.");
+            Assert(!ReleaseCache.HasSafePermissions(new RawSecurityDescriptor("O:BU" + acl), user),
+                "Reject an untrusted owner even with an otherwise private ACL.");
+            Assert(!ReleaseCache.HasSafePermissions(new RawSecurityDescriptor("O:SY"), user),
+                "Reject a missing discretionary ACL.");
+            foreach (string rights in new[] { "GW", "GA", "WD", "WO", "SD", "0x40", "0x100" })
+                Assert(!ReleaseCache.HasSafePermissions(new RawSecurityDescriptor("O:SY" + acl + "(A;OIIO;" + rights + ";;;WD)"), user),
+                    "Reject unsafe grants even when inherited only by files: " + rights);
+        }
+
+        private static void VerifyLinkedCache(string junction)
+        {
+            string asset = WithIntegrity(Asset(Installer, "uploaded", Download), "3", "\"" + Digest + "\"");
+            ReleaseArtifact artifact = Check(Release("[" + asset + "]")).Artifact;
+            Expect<IOException>(() => ReleaseDownloader.Download(artifact, null, CancellationToken.None, junction, request =>
+            {
+                throw new InvalidOperationException("Never begin a download through a linked cache.");
+            }));
+            Expect<IOException>(() => ReleaseDownloader.CleanupHandedOff(junction));
+        }
+
+        private static void Expect<T>(Action action) where T : Exception
+        {
+            try { action(); }
+            catch (T) { assertions++; return; }
+            throw new InvalidOperationException("Expected " + typeof(T).Name + ".");
+        }
+
+        private static string WithIntegrity(string asset, string size, string digest)
+        {
+            return asset.Substring(0, asset.Length - 1) + ",\"size\":" + size + ",\"digest\":" + digest + "}";
         }
 
         private static void VerifyVersions()
@@ -283,7 +521,7 @@ namespace CodexSwitch
             Assert(ReleaseCheck.Check(Installed, network).Status == ReleaseCheckStatus.UpdateAvailable, "A fresh manual check can succeed after timeout.");
         }
 
-        private static int SmokeTest()
+        private static int SmokeTest(string cache)
         {
             ReleaseCheckResult result = ReleaseCheck.Check(new Version(0, 4, 4));
             if (result.Status == ReleaseCheckStatus.Error)
@@ -295,7 +533,15 @@ namespace CodexSwitch
                 "/CodexSwitch-Setup-" + result.LatestVersion + "-x64.exe";
             Assert(result.CurrentVersion == "0.4.4" && result.Status == ReleaseCheckStatus.UpdateAvailable && result.DownloadUrl == expected,
                 "Expected a verified update from the simulated installation of 0.4.4.");
-            Console.WriteLine("GitHub latest release check returned {0} (installed {1}, latest {2}): {3}", result.Status, result.CurrentVersion, result.LatestVersion, result.DownloadUrl);
+            Assert(result.Artifact != null, "GitHub must return installer size and SHA-256 metadata for the live download.");
+            string path;
+            using (VerifiedInstaller verified = ReleaseDownloader.Download(result.Artifact, null, CancellationToken.None, cache, null))
+            {
+                path = verified.Path;
+                Assert(new FileInfo(path).Length == result.Artifact.Size, "Verify the live installer size.");
+            }
+            Assert(!File.Exists(path), "Clean up the live installer without executing it.");
+            Console.WriteLine("GitHub update verified and removed (simulated {0}, latest {1}, {2} bytes).", result.CurrentVersion, result.LatestVersion, result.Artifact.Size);
             return 0;
         }
 

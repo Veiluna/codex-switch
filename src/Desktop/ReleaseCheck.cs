@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -31,14 +32,40 @@ namespace CodexSwitch
         internal string LatestVersion { get; private set; }
         internal string DownloadUrl { get; private set; }
         internal string ErrorMessage { get; private set; }
+        internal ReleaseArtifact Artifact { get; private set; }
 
         internal ReleaseCheckResult(ReleaseCheckStatus status, string currentVersion, string latestVersion, string downloadUrl, string errorMessage)
+            : this(status, currentVersion, latestVersion, downloadUrl, errorMessage, null)
+        {
+        }
+
+        internal ReleaseCheckResult(ReleaseCheckStatus status, string currentVersion, string latestVersion, string downloadUrl,
+            string errorMessage, ReleaseArtifact artifact)
         {
             Status = status;
             CurrentVersion = currentVersion;
             LatestVersion = latestVersion;
             DownloadUrl = downloadUrl;
             ErrorMessage = errorMessage;
+            Artifact = artifact;
+        }
+    }
+
+    internal sealed class ReleaseArtifact
+    {
+        internal readonly Version Version;
+        internal readonly string FileName;
+        internal readonly string DownloadUrl;
+        internal readonly long Size;
+        internal readonly string Digest;
+
+        internal ReleaseArtifact(Version version, string fileName, string downloadUrl, long size, string digest)
+        {
+            Version = version;
+            FileName = fileName;
+            DownloadUrl = downloadUrl;
+            Size = size;
+            Digest = digest;
         }
     }
 
@@ -71,9 +98,11 @@ namespace CodexSwitch
         private const int RequestTimeoutMilliseconds = 5000;
         private const int CheckTimeoutMilliseconds = 12000;
         internal const int MaximumResponseBytes = 256 * 1024;
+        internal const long MaximumInstallerBytes = 128 * 1024 * 1024;
 
         private static readonly Version AssemblyVersion = typeof(ReleaseCheck).Assembly.GetName().Version;
         private static readonly Regex StableTag = new Regex(@"\Av(?:0|[1-9][0-9]{0,9})\.(?:0|[1-9][0-9]{0,9})\.(?:0|[1-9][0-9]{0,9})\z", RegexOptions.CultureInvariant);
+        private static readonly Regex Sha256Digest = new Regex(@"\Asha256:[0-9a-fA-F]{64}\z", RegexOptions.CultureInvariant);
         private static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
 
         internal static string CurrentVersion { get { return DisplayVersion(AssemblyVersion); } }
@@ -145,10 +174,24 @@ namespace CodexSwitch
             string name = InstallerName(latest);
             string download = DownloadAddress(tag, name);
             XElement assets = Field(release, "assets");
-            if (!HasType(assets, "array") || !HasOfficialInstaller(assets, name, download))
+            XElement installer = HasType(assets, "array") ? FindOfficialInstaller(assets, name, download) : null;
+            if (installer == null)
                 return Failure(installed, latest, InvalidInstaller);
 
-            return Success(installed, latest, download);
+            XElement sizeField = Field(installer, "size");
+            long size;
+            ReleaseArtifact artifact = HasType(sizeField, "number") && Int64.TryParse(sizeField.Value, NumberStyles.None, CultureInfo.InvariantCulture, out size)
+                ? new ReleaseArtifact(latest, name, download, size, StringField(installer, "digest")) : null;
+            return Success(installed, latest, download, IsOfficialArtifact(artifact) ? artifact : null);
+        }
+
+        internal static bool IsOfficialArtifact(ReleaseArtifact artifact)
+        {
+            if (artifact == null || artifact.Size <= 0 || artifact.Size > MaximumInstallerBytes ||
+                artifact.Digest == null || !Sha256Digest.IsMatch(artifact.Digest) || DisplayVersion(artifact.Version) == null)
+                return false;
+            string name = InstallerName(artifact.Version);
+            return artifact.FileName == name && artifact.DownloadUrl == DownloadAddress("v" + DisplayVersion(artifact.Version), name);
         }
 
         internal static HttpWebRequest CreateRequest()
@@ -156,7 +199,7 @@ namespace CodexSwitch
             return CreateRequest(ApiUrl, "GET");
         }
 
-        private static HttpWebRequest CreateRequest(string url, string method)
+        internal static HttpWebRequest CreateRequest(string url, string method)
         {
             var request = (HttpWebRequest)WebRequest.Create(url);
             request.Method = method;
@@ -270,21 +313,21 @@ namespace CodexSwitch
             }
         }
 
-        private static bool HasOfficialInstaller(XElement assets, string name, string download)
+        private static XElement FindOfficialInstaller(XElement assets, string name, string download)
         {
             XElement installer = null;
             foreach (XElement asset in assets.Elements())
             {
-                if (!HasType(asset, "object")) return false;
+                if (!HasType(asset, "object")) return null;
                 string assetName = StringField(asset, "name");
-                if (String.IsNullOrEmpty(assetName)) return false;
+                if (String.IsNullOrEmpty(assetName)) return null;
                 if (!String.Equals(assetName, name, StringComparison.Ordinal)) continue;
-                if (installer != null) return false;
+                if (installer != null) return null;
                 installer = asset;
             }
 
             return installer != null && StringField(installer, "state") == "uploaded" &&
-                String.Equals(StringField(installer, "browser_download_url"), download, StringComparison.Ordinal);
+                String.Equals(StringField(installer, "browser_download_url"), download, StringComparison.Ordinal) ? installer : null;
         }
 
         private static XElement Field(XElement element, string name)
@@ -314,9 +357,15 @@ namespace CodexSwitch
 
         private static bool IsOfficialAssetRedirect(ReleaseHttpResponse response)
         {
+            return response.StatusCode == 302 && IsOfficialAssetAddress(response.Location);
+        }
+
+        internal static bool IsOfficialAssetAddress(string location)
+        {
             Uri redirect;
-            return response.StatusCode == 302 && response.Location != null && response.Location.StartsWith(AssetStorage, StringComparison.Ordinal) &&
-                Uri.TryCreate(response.Location, UriKind.Absolute, out redirect) && redirect.IsWellFormedOriginalString() &&
+            return location != null && location.StartsWith(AssetStorage, StringComparison.Ordinal) &&
+                Uri.TryCreate(location, UriKind.Absolute, out redirect) && redirect.IsWellFormedOriginalString() &&
+                redirect.Scheme == Uri.UriSchemeHttps && redirect.IsDefaultPort && redirect.UserInfo.Length == 0 &&
                 redirect.Host == "release-assets.githubusercontent.com" && redirect.Fragment.Length == 0;
         }
 
@@ -346,11 +395,11 @@ namespace CodexSwitch
             return version == null || version.Build < 0 ? null : version.ToString(3);
         }
 
-        private static ReleaseCheckResult Success(Version installed, Version latest, string download)
+        private static ReleaseCheckResult Success(Version installed, Version latest, string download, ReleaseArtifact artifact = null)
         {
             bool current = IsUpToDate(installed, latest);
             return new ReleaseCheckResult(current ? ReleaseCheckStatus.UpToDate : ReleaseCheckStatus.UpdateAvailable,
-                DisplayVersion(installed), DisplayVersion(latest), current ? null : download, null);
+                DisplayVersion(installed), DisplayVersion(latest), current ? null : download, null, current ? null : artifact);
         }
 
         private static ReleaseCheckResult Failure(Version installed, Version latest, string message)

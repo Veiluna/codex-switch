@@ -1,5 +1,6 @@
 ﻿using System;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Diagnostics;
 using System.Reflection;
@@ -17,9 +18,9 @@ internal static class InstallerServiceTests
         try { operation(); } catch (Exception e) { Check(e.Message.Contains(contains), "错误信息不符：" + e.Message); return; }
         throw new Exception("预期失败：" + contains);
     }
-    private static InstallConfiguration Configuration(string name)
+    private static InstallConfiguration Configuration(string name, string id = null)
     {
-        string id = Guid.NewGuid().ToString("N");
+        if (id == null) id = Guid.NewGuid().ToString("N");
         return new InstallConfiguration {
             InstallDirectory = Path.Combine(scratch, name + id, "Programs", "CodexSwitch"),
             ProgramsDirectory = Path.Combine(scratch, name + id, "StartMenu"),
@@ -581,6 +582,83 @@ internal static class InstallerServiceTests
             Check((string)Raw(c,"Path") == "C:\\foreign" && !File.Exists(Path.Combine(c.InstallDirectory,"codex-switch.exe")),"旧百分号目录卸载失败");
         } finally { Environment.SetEnvironmentVariable(variable,previous); CleanRegistry(c); }
     }
+    private static InstallConfiguration UpdateConfiguration(string id, bool upgrade)
+    {
+        var config = Configuration("update", id);
+        config.Version = new Version(upgrade ? "0.4.7.0" : "0.4.6.0");
+        config.LoadPayload = name => name == "Payload.CodexSwitch.exe"
+            ? File.ReadAllBytes(Path.Combine(scratch, upgrade ? "NEW.exe" : "OLD.exe"))
+            : Encoding.UTF8.GetBytes(name + config.Version);
+        return config;
+    }
+
+    private static void InAppUpdate(InstallComponents components, string scenario)
+    {
+        string id = Guid.NewGuid().ToString("N");
+        var config = UpdateConfiguration(id, false);
+        string directory = Path.Combine(scratch, "更新 " + id);
+        string desktop = Path.Combine(directory, "CodexSwitch.exe");
+        string root = Path.Combine(directory, "fake home");
+        string restarts = Path.Combine(root, "restarts.txt");
+        string token = Guid.NewGuid().ToString("N");
+        string stopName = @"Local\UpdateFixture.Stop." + id;
+        try {
+            new InstallService(config).Install(components, directory);
+            Directory.CreateDirectory(root);
+            File.WriteAllText(Path.Combine(root, "sentinel"), "fixture");
+            var oldStart = new ProcessStartInfo(desktop) { UseShellExecute = false, CreateNoWindow = true };
+            oldStart.EnvironmentVariables["UPDATE_TEST_STOP"] = stopName;
+            oldStart.EnvironmentVariables["CODEX_HOME"] = root;
+            using (var stop = new EventWaitHandle(false, EventResetMode.ManualReset, stopName))
+            using (var ready = new EventWaitHandle(false, EventResetMode.ManualReset, @"Local\CodexSwitch.UpdateReady." + token))
+            using (var approve = new EventWaitHandle(false, EventResetMode.ManualReset, @"Local\CodexSwitch.UpdateApprove." + token))
+            using (var old = Process.Start(oldStart)) {
+                try {
+                    long ticks = old.StartTime.ToUniversalTime().Ticks;
+                    if (scenario == "wrong-time") ticks++;
+                    string command = "--update-worker " + Quoted(scratch) + " " + id + " " + scenario + " update --pid " + old.Id
+                        + " --started " + ticks + " --desktop " + Quoted(desktop) + " --ready " + token;
+                    var start = new ProcessStartInfo(Assembly.GetExecutingAssembly().Location, command) { UseShellExecute = false, CreateNoWindow = true };
+                    start.EnvironmentVariables["CODEX_HOME"] = root;
+                    using (var updater = Process.Start(start)) {
+                        if (scenario == "wrong-time" || scenario == "same-version") {
+                            Check(updater.WaitForExit(8000) && updater.ExitCode != 0 && !ready.WaitOne(0) && !old.HasExited, "错误启动时间触发交接");
+                        } else {
+                            Check(ready.WaitOne(8000) && !updater.HasExited && !old.HasExited, "安装器未接管运行中的桌面");
+                            Check(!File.Exists(restarts), "旧桌面仍运行时启动新版");
+                            if (scenario == "missing-state") File.Delete(Path.Combine(directory, ".codex-switch-install.xml"));
+                            if (scenario != "unapproved") approve.Set();
+                            if (scenario == "timeout") {
+                                Check(updater.WaitForExit(35000) && updater.ExitCode != 0 && !old.HasExited, "超时后还在运行或终止了原进程");
+                            } else {
+                                stop.Set();
+                                Check(old.WaitForExit(5000) && updater.WaitForExit(scenario == "unapproved" ? 35000 : 12000), "安装器未在桌面退出后结束");
+                            }
+                            if (scenario != "success" && scenario != "cleanup") Check(updater.ExitCode != 0, "故障被报告为安装成功");
+                            else {
+                                Check(updater.ExitCode == 0, "安装器退出失败");
+                                if (scenario == "cleanup")
+                                    Check(Directory.GetFiles(directory, "*.cs-backup-*").Length > 0, "清理故障夹具未留下预期备份");
+                                Check(SpinWait.SpinUntil(() => File.Exists(restarts) && new FileInfo(restarts).Length > 0, 8000), "未从原根目录启动新版");
+                                Check(String.Join("", File.ReadAllLines(restarts)) == desktop && File.ReadAllLines(restarts).Length == 1, "重启次数或目录错误");
+                                Check(new InstallService(config).GetDefaultComponents() == components && File.Exists(Path.Combine(directory, "codex-switch.exe")) == (components == InstallComponents.All), "改变组件选择");
+                                using (var key = Registry.CurrentUser.OpenSubKey(config.UninstallKey))
+                                    Check((string)key.GetValue("DisplayVersion") == "0.4.7" && (string)key.GetValue("InstallLocation") == directory, "版本或安装路径错误");
+                            }
+                        }
+                    }
+                    if (scenario == "restart-failure") {
+                        using (var key = Registry.CurrentUser.OpenSubKey(config.UninstallKey))
+                            Check((string)key.GetValue("DisplayVersion") == "0.4.7" && !File.Exists(restarts), "重启失败未保留已提交状态");
+                    } else if (scenario != "success" && scenario != "cleanup") {
+                        Check(!File.Exists(restarts) && File.ReadAllBytes(desktop).SequenceEqual(File.ReadAllBytes(Path.Combine(scratch,"OLD.exe"))), "失败时更改桌面或执行重启");
+                    }
+                    Check(File.ReadAllText(Path.Combine(root,"sentinel")) == "fixture", "更改测试账号目录");
+                } finally { stop.Set(); old.WaitForExit(5000); }
+            }
+        } finally { CleanRegistry(config); }
+    }
+
     public static int Main(string[] args)
     {
         if (args.Length == 1 && args[0] == "--hold") { Console.WriteLine("ready"); Thread.Sleep(30000); return 0; }
@@ -590,7 +668,30 @@ internal static class InstallerServiceTests
                 InstallService service = new InstallService(c); service.Uninstall(); Console.WriteLine(service.RetainedHelperPath); return 0;
             } catch (Exception e) { Console.Error.WriteLine(e); return 1; }
         }
+        if (args.Length >= 5 && args[0] == "--update-worker") {
+            scratch = args[1];
+            var c = UpdateConfiguration(args[2], args[3] != "same-version");
+            if (args[3] == "rollback") c.Fault = point => { if (point == "registration") throw new IOException("模拟提交失败"); };
+            if (args[3] == "cleanup") c.Fault = point => { if (point == "cleanup") throw new IOException("模拟升级后清理失败"); };
+            if (args[3] == "restart-failure") c.LoadPayload = name => Encoding.UTF8.GetBytes("无法启动的测试文件 " + name);
+            try {
+                var service = new InstallService(c);
+                SetupProgram.RunUpdate(args.Skip(4).ToArray(), service);
+                Check((args[3] == "cleanup") == !String.IsNullOrEmpty(service.UpdateCleanupWarning), "升级结果未正确标记清理警告");
+                return 0;
+            }
+            catch (Exception e) { Console.Error.WriteLine(e.Message); return 1; }
+        }
         scratch = args[0];
+        try {
+            InAppUpdate(InstallComponents.All, "cleanup");
+            InAppUpdate(InstallComponents.Desktop, "success"); InAppUpdate(InstallComponents.All, "success");
+            InAppUpdate(InstallComponents.Desktop, "wrong-time"); InAppUpdate(InstallComponents.All, "missing-state");
+            InAppUpdate(InstallComponents.Desktop, "same-version"); InAppUpdate(InstallComponents.All, "rollback");
+            InAppUpdate(InstallComponents.Desktop, "restart-failure"); InAppUpdate(InstallComponents.Desktop, "timeout");
+            InAppUpdate(InstallComponents.Desktop, "unapproved");
+            Console.WriteLine("PASS isolated in-app update: custom desktop/all installations, process identity, state loss, same version, rollback, restart failure, cleanup warning, exit timeout, unapproved exit");
+        } catch (Exception e) { Console.Error.WriteLine(e); return 1; }
         try { PercentDirectories(); CustomDirectories(); CustomDirectoryEvidence(); MigrationPathOwnership(); Arguments(); Components(); ComponentOwnership(); LeafOwnershipMetadataPolicy(); Lifecycle(); OwnershipAndPath(); RollbackAndLocks(); RollbackPreservesIndependentFiles(); TransactionObjectOwnership(); LegacyAndUnsafe(); RealImagesAndConcurrency(); ShortcutAndRegistration(); CleanupFailureAfterCommit(); Console.WriteLine("PASS " + assertions + " assertions"); return 0; }
         catch (Exception e) { Console.Error.WriteLine(e); return 1; }
     }

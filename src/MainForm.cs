@@ -243,6 +243,8 @@ namespace CodexSwitch
         }
 
         private readonly IDesktopAccounts service;
+        private readonly UpdatePanel updates;
+        private readonly LinkLabel complete;
         private readonly Button switchButton, saveButton, deleteButton;
         private readonly DetailPreview basicDetails;
         private readonly Label countLabel, statusLabel, currentLabel;
@@ -275,9 +277,9 @@ namespace CodexSwitch
         {
             for(int i=0;i<AccountList.Items.Count;i++) if(EntryAt(i).Name==name) { AccountList.SelectedIndex=i; return; }
         }
-        internal MainForm(string root) : this(new DesktopAccounts(root)) { }
-        internal MainForm(IDesktopAccounts service) : this(service, ReleaseCheck.Check, UpdatePanel.OpenBrowser) { }
-        internal MainForm(IDesktopAccounts service, Func<ReleaseCheckResult> checkUpdates, Action<string> openBrowser)
+        internal MainForm(string root) : this(new DesktopAccounts(root), ReleaseCheck.Check, ReleaseDownloader.Download, new UpdateHandoff(root).Start) { }
+        internal MainForm(IDesktopAccounts service, Func<ReleaseCheckResult> checkUpdates,
+            Func<ReleaseArtifact, Action<long,long>, CancellationToken, VerifiedInstaller> download, Func<string,UpdateApproval> handoff)
         {
             this.service=service;
             Name="CodexSwitchWindow"; Text="Codex 账号切换"; ShowIcon=true; StartPosition=FormStartPosition.CenterScreen;
@@ -292,7 +294,8 @@ namespace CodexSwitch
             sidebar.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             foreach(int height in new[]{36,26,46,42}) sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute,height));
             sidebar.RowStyles.Add(new RowStyle(SizeType.Percent,100)); sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute,14)); sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute,44));
-            sidebar.Controls.Add(new UpdatePanel(checkUpdates,openBrowser),0,0);
+            updates=new UpdatePanel(checkUpdates,download,handoff,SetBusy);
+            sidebar.Controls.Add(updates,0,0);
             currentLabel=NativeStyle.Label("",10,true); currentLabel.Name="CurrentLoginLabel"; currentLabel.AutoEllipsis=true;
             sidebar.Controls.Add(currentLabel,0,1); sidebar.Controls.Add(NativeStyle.Label("搜索账号",9,false),0,2);
             SearchBox=new TextBox { Name="SearchBox", AccessibleName="搜索账号名称或邮箱", TabIndex=0 };
@@ -316,7 +319,7 @@ namespace CodexSwitch
             basicDetails=new DetailPreview("AccountDetails"); basicDetails.AccessibleName="账号身份信息，可查看完整详情"; detail.Controls.Add(basicDetails,0,4);
             detail.Controls.Add(DetailLabel.Create("上次离开时的额度",11,true),0,5);
             QuotaText=new DetailPreview("QuotaText"); QuotaText.AccessibleName="额度快照、成功时间、失败状态及各窗口到点提醒，可查看完整详情"; detail.Controls.Add(QuotaText,0,6);
-            var complete=new LinkLabel { Name="ViewFullDetailsButton", Text="查看完整详情", AccessibleName="查看完整详情，可选择并复制全部内容",
+            complete=new LinkLabel { Name="ViewFullDetailsButton", Text="查看完整详情", AccessibleName="查看完整详情，可选择并复制全部内容",
                 AutoSize=true, UseCompatibleTextRendering=true, Margin=Padding.Empty, TabStop=true, TabIndex=6, LinkColor=NativeStyle.Primary, ActiveLinkColor=NativeStyle.Primary };
             complete.LinkClicked+=delegate { using(var dialog=new FullDetailsDialog(FullDetailsText)) dialog.ShowDialog(this); };
             detail.Controls.Add(complete,0,7);
@@ -357,7 +360,8 @@ namespace CodexSwitch
             TrayIcon=new NotifyIcon { Icon=applicationIcon, Text="Codex Switch", ContextMenuStrip=trayMenu, Visible=false };
             TrayIcon.DoubleClick+=delegate { RestoreFromTray(); };
             FormClosing+=delegate(object sender,FormClosingEventArgs e) {
-                if(busy) { e.Cancel=true; RestoreFromTray(); SetStatus("操作进行中，请等待结果后关闭窗口。"); }
+                if(updates.InProgress) { e.Cancel=true; updates.Cancel(true); RestoreFromTray(); }
+                else if(busy) { e.Cancel=true; RestoreFromTray(); SetStatus("操作进行中，请等待结果后关闭窗口。"); }
                 else closing=true;
             };
             RefreshAccounts(null);
@@ -528,6 +532,8 @@ namespace CodexSwitch
             bool hasCurrent=false; foreach(var entry in entries) hasCurrent|=entry.IsCurrent;
             saveButton.Enabled=!busy && hasCurrent && !readFailed && !currentReadFailed;
             SearchBox.Enabled=AccountList.Enabled=RefreshButton.Enabled=!busy;
+            updates.Enabled=!busy || updates.InProgress;
+            complete.Enabled=!updates.InProgress;
         }
         private void SetBusy(bool value) { busy=value; UpdateActions(); }
         internal void InvokeSelectedAccount()

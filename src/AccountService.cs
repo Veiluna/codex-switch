@@ -99,12 +99,11 @@ namespace CodexSwitch
         static string ClaimUser(Dictionary<string,object> claims)
         {
             object raw;
-            if(claims==null || claims.TryGetValue("chatgpt_user_id",out raw) && raw!=null && !(raw is string) ||
-                claims.TryGetValue("user_id",out raw) && raw!=null && !(raw is string)) return null;
-            string primary=AccountStore.Str(claims,"chatgpt_user_id"),fallback=AccountStore.Str(claims,"user_id");
-            if(primary!=null && !ConfirmedId(primary) || fallback!=null && !ConfirmedId(fallback)) return null;
-            if(primary!=null && fallback!=null && primary!=fallback) return null;
-            return primary??fallback;
+            if(claims==null) return null;
+            if(!claims.TryGetValue("chatgpt_user_id",out raw) || raw==null)
+                claims.TryGetValue("user_id",out raw);
+            string selected=raw as string;
+            return selected!=null && ConfirmedId(selected) ? selected : null;
         }
         static bool VerifyCurrentIdentity(byte[] bytes,AccountDetails details)
         {
