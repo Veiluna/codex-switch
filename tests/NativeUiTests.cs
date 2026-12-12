@@ -54,8 +54,11 @@ namespace CodexSwitch
             internal string Target, DeletedSnapshot, SwitchedSnapshot;
             internal string SwitchMessage;
             internal OperationResult SwitchResult;
-            internal bool FailList, DelaySwitch, ConfirmBoth, LastApproved;
-            internal string[] ConfirmPhases;
+            internal bool FailList, DelaySwitch, LastApproved;
+            internal string[] ConfirmPhases, ConfirmTargets;
+            internal volatile bool[] ApprovalResults;
+            internal Func<string,string,bool> LastApproval;
+            internal Action BeforeApprovals;
             internal readonly ManualResetEvent Release = new ManualResetEvent(false);
             public CatalogEntry[] List() { ListCount++; if (FailList) throw new Exception("synthetic"); return Entries; }
             public OperationResult Save(string name) { SaveCount++; return new OperationResult(SaveCount > 1, "Saved", SaveCount > 1 ? "已保存" : "名称已存在"); }
@@ -64,16 +67,228 @@ namespace CodexSwitch
             {
                 SwitchedSnapshot=snapshot;
                 Check(Thread.CurrentThread.GetApartmentState() == ApartmentState.STA, "切换服务必须在STA线程");
-                SwitchCount++; Target = name;
+                Target=name; LastApproval=confirm; Interlocked.Increment(ref SwitchCount);
                 if (DelaySwitch) Release.WaitOne(6000);
-                LastApproved = !ConfirmBoth || (confirm("Close", name) && confirm("Force", name));
-                if(ConfirmPhases!=null) { LastApproved=true; foreach(string phase in ConfirmPhases) LastApproved=confirm(phase,name) && LastApproved; }
+                if(BeforeApprovals!=null) BeforeApprovals();
+                LastApproved=true;
+                var results=new bool[ConfirmPhases==null?0:ConfirmPhases.Length];
+                for(int index=0;index<results.Length;index++)
+                {
+                    results[index]=confirm(ConfirmPhases[index],ConfirmTargets==null?name:ConfirmTargets[index]);
+                    LastApproved&=results[index];
+                }
+                ApprovalResults=results;
                 return SwitchResult??new OperationResult(LastApproved, LastApproved ? "Switched" : "Cancelled", SwitchMessage??(LastApproved ? "切换完成" : "已取消切换"));
             }
             public void Dispose() { Release.Dispose(); }
         }
         private static CatalogEntry Entry(string name, bool current, bool saved)
                 { return new CatalogEntry { Name = name, IsCurrent = current, IsSaved = saved, SnapshotId = "snapshot-"+name, AccountId = "fixture-"+name, QuotaText = "5小时窗口：上次剩余 0%", Windows = new QuotaWindow[0] }; }
+        private static void CheckApprovals(MainForm form,FakeService fake,string[] phases,bool[] expected,string[] targets=null)
+        {
+            fake.ConfirmPhases=phases; fake.ConfirmTargets=targets;
+            ((Button)form.Controls.Find("SwitchButton",true)[0]).PerformClick();
+            Check(form.OperationBusy,"点击切换按钮未启动操作");
+            PumpUntil(delegate { return !form.OperationBusy; });
+            Check(fake.ApprovalResults!=null && fake.ApprovalResults.Length==expected.Length,"授权回调未完成");
+            for(int index=0;index<expected.Length;index++)
+                Check(fake.ApprovalResults[index]==expected[index],"阶段 "+(phases[index]??"<null>")+" 在第 "+index+" 步返回错误");
+        }
+        private static void CheckSwitchRisk(MainForm form)
+        {
+            var risk=(Label)form.Controls.Find("SwitchRiskLabel",true)[0];
+            var button=(Button)form.Controls.Find("SwitchButton",true)[0];
+            Check(risk.Visible && risk.Text.Contains("正常退出") && risk.Text.Contains("超时会自动强制结束") &&
+                risk.Text.Contains("中断任务") && risk.Text.Contains("丢失未保存的内容"),"切换前未完整提示正常退出超时后自动强制结束、任务中断和未保存内容丢失");
+            var size=TextRenderer.MeasureText(risk.Text,risk.Font,new Size(risk.Width-1,Int32.MaxValue),TextFormatFlags.NoPadding|TextFormatFlags.WordBreak|TextFormatFlags.NoPrefix);
+            var buttonOrigin=button.PointToScreen(Point.Empty); var riskOrigin=risk.PointToScreen(Point.Empty);
+            Check(size.Width<=risk.Width-1 && size.Height<=risk.Height && buttonOrigin.Y>=riskOrigin.Y+risk.Height && buttonOrigin.Y-riskOrigin.Y-risk.Height<=button.Height,"切换风险提示被裁切或离开了切换按钮");
+            Check(button.AccessibleDescription==risk.Text && form.AccountList.AccessibleDescription.Contains(risk.Text),"切换风险提示不能通过键盘入口读取");
+        }
+        private static void RunSwitchApprovalTests()
+        {
+            var target=Entry("approval-target",false,true);
+            var fake=new FakeService { Entries=new[]{Entry("approval-current",true,true),target} };
+            using(var form=new MainForm(fake))
+            {
+                form.Show(); Application.DoEvents(); form.SelectEntry(target.Name);
+                CheckSwitchRisk(form);
+                form.Size=form.MinimumSize; form.PerformLayout(); Application.DoEvents();
+                CheckSwitchRisk(form);
+                CheckApprovals(form,fake,new[]{"Close","Close"},new[]{true,false});
+                CheckApprovals(form,fake,new[]{"Force","Close"},new[]{false,false});
+                CheckApprovals(form,fake,new[]{null,"Close"},new[]{false,false});
+                CheckApprovals(form,fake,new[]{"Unexpected","Close"},new[]{false,false});
+                CheckApprovals(form,fake,new[]{"Close","Close"},new[]{false,false},new[]{"other-target",target.Name});
+                CheckApprovals(form,fake,new[]{"Close","Force","Force"},new[]{true,false,false},new[]{target.Name,"other-target",target.Name});
+                CheckApprovals(form,fake,new[]{"Close","Force","Force"},new[]{true,true,false});
+                CheckApprovals(form,fake,new[]{"Close","Close","Force"},new[]{true,false,false});
+                CheckApprovals(form,fake,new[]{"Close"},new[]{true});
+                var previous=fake.LastApproval;
+                Check(!previous("Force",target.Name),"已返回的切换授权仍能放行强制结束");
+                fake.DelaySwitch=true; fake.ConfirmPhases=new[]{"Close","Force"};
+                int nextSwitch=fake.SwitchCount+1;
+                string originalSnapshot=target.SnapshotId;
+                EventHandler refreshSnapshot=delegate { if(!form.AccountList.Enabled) target.SnapshotId="new-snapshot"; };
+                form.AccountList.EnabledChanged+=refreshSnapshot;
+                form.AccountList.Focus();
+                var key=new KeyEventArgs(Keys.Enter);
+                typeof(ListBox).GetMethod("OnKeyDown",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic).Invoke(form.AccountList,new object[]{key});
+                Check(key.SuppressKeyPress && form.OperationBusy,"账号列表 Enter 未启动切换或未消费按键");
+                PumpUntil(delegate { return fake.SwitchCount==nextSwitch; });
+                Check(target.SnapshotId!=originalSnapshot,"测试未在工作线程启动前更换选中的快照");
+                form.AccountList.EnabledChanged-=refreshSnapshot;
+                Check(!previous("Force",target.Name),"旧授权被下一次切换复用");
+                fake.Release.Set(); PumpUntil(delegate { return !form.OperationBusy; });
+                Check(fake.LastApproved && fake.Target==target.Name && fake.SwitchedSnapshot==originalSnapshot,"按 Enter 未仅授权触发时的目标快照");
+                Check(form.SelectedEntry.Name==target.Name && form.AccountList.Focused,"按 Enter 切换后丢失目标选区或列表焦点");
+                target.SnapshotId=null;
+                ((Button)form.Controls.Find("SwitchButton",true)[0]).PerformClick();
+                Check(!form.OperationBusy && fake.SwitchCount==nextSwitch && form.StatusText.Contains("刷新"),"缺少目标快照时不应向切换服务发出授权");
+                target.SnapshotId=originalSnapshot;
+            }
+            using(var resume=new ManualResetEvent(false))
+            {
+                fake=new FakeService { Entries=new[]{target}, ConfirmPhases=new[]{"Close","Force"}, BeforeApprovals=delegate { resume.WaitOne(6000); } };
+                using(var form=new MainForm(fake))
+                {
+                    form.Show(); Application.DoEvents(); form.SelectEntry(target.Name);
+                    ((Button)form.Controls.Find("SwitchButton",true)[0]).PerformClick();
+                    PumpUntil(delegate { return fake.SwitchCount==1; });
+                    form.Dispose(); resume.Set();
+                    PumpUntil(delegate { return fake.ApprovalResults!=null; });
+                    Check(!fake.ApprovalResults[0] && !fake.ApprovalResults[1],"窗体销毁后仍放行了关闭操作");
+                }
+            }
+        }
+        private static void RunUpdateTests()
+        {
+            const string downloadUrl="https://github.com/Veiluna/codex-switch/releases/download/v0.4.7/CodexSwitch-Setup-0.4.7-x64.exe";
+            var fake=new FakeService { Entries=new[]{Entry("update-current",true,true),Entry("update-target",false,true)} };
+            using(var started=new ManualResetEvent(false))
+            using(var release=new ManualResetEvent(false))
+            {
+                int checkCount=0, browserCount=0, uiThread=Thread.CurrentThread.ManagedThreadId;
+                Thread checkThread=null;
+                string openedUrl=null;
+                bool browserUnavailable=false;
+                Func<ReleaseCheckResult> check=delegate {
+                    checkThread=Thread.CurrentThread;
+                    int request=Interlocked.Increment(ref checkCount);
+                    if(request==1)
+                    {
+                        started.Set();
+                        release.WaitOne(6000);
+                    }
+                    if(request==2) return new ReleaseCheckResult(ReleaseCheckStatus.UpToDate,"0.4.6","0.4.6",null,null);
+                    if(request==3) return new ReleaseCheckResult(ReleaseCheckStatus.Error,"0.4.6",null,null,"暂时无法连接更新服务，请稍后重试。");
+                    if(request==4) throw new Exception("synthetic-sensitive-error");
+                    if(request==6) return null;
+                    return new ReleaseCheckResult(ReleaseCheckStatus.UpdateAvailable,"0.4.6","0.4.7",downloadUrl,null);
+                };
+                Action<string> openBrowser=delegate(string url) {
+                    Check(Thread.CurrentThread.ManagedThreadId==uiThread,"下载动作未由界面线程触发");
+                    browserCount++;
+                    openedUrl=url;
+                    if(browserUnavailable) throw new Exception("synthetic-browser-error");
+                };
+                using(var form=new MainForm(fake,check,openBrowser))
+                {
+                    form.Show(); Application.DoEvents();
+                    var checkButton=(Button)form.Controls.Find("CheckUpdateButton",true)[0];
+                    var downloadButton=(Button)form.Controls.Find("DownloadUpdateButton",true)[0];
+                    var status=(Label)form.Controls.Find("UpdateStatus",true)[0];
+                    Check(checkButton.Visible && checkButton.TabStop && checkButton.Text=="检查更新" && checkButton.AccessibleName=="检查更新","检查更新应为可使用键盘访问的独立按钮");
+                    Check(checkButton.Parent!=form.RefreshButton.Parent && checkButton.FindForm()==form,"检查更新与搜索框的刷新按钮混用");
+                    var brand=(Label)form.Controls.Find("BrandLabel",true)[0];
+                    Check(checkButton.Parent==brand.Parent && checkButton.Left>=brand.Right && brand.Width>=brand.PreferredWidth,"检查更新应在品牌行右侧且不截断品牌标题");
+                    form.SearchBox.Text="update"; form.SelectEntry("update-target");
+                    form.RefreshButton.PerformClick(); RaiseActivated(form);
+                    Check(checkCount==0 && browserCount==0 && !status.Visible && !downloadButton.Visible,"启动、刷新账号或激活窗口不得自动检查更新");
+                    string accountStatus=form.StatusText;
+                    int reads=fake.ListCount;
+                    var selected=form.SelectedEntry;
+                    try
+                    {
+                        checkButton.PerformClick();
+                        PumpUntil(delegate { return started.WaitOne(0); });
+                        Check(checkThread.ManagedThreadId!=uiThread && checkThread.IsBackground,"更新检查必须在可安全退出的后台线程运行");
+                        checkButton.PerformClick();
+                        Check(checkCount==1 && !checkButton.Enabled && status.Text.Contains("正在检查") && !downloadButton.Visible,"等待期间应显示进度并拒绝重复检查");
+                        Check(form.SearchBox.Enabled && form.RefreshButton.Enabled && !form.OperationBusy,"更新检查影响了账号操作");
+                        form.WindowState=FormWindowState.Minimized; Application.DoEvents();
+                        release.Set();
+                        Check(checkThread.Join(6000),"更新检查线程没有结束");
+                        Application.DoEvents();
+                        Check(!form.Visible && form.TrayIcon.Visible && browserCount==0,"完成更新检查不应恢复托盘窗口或打开浏览器");
+                        form.TrayIcon.ContextMenuStrip.Items[0].PerformClick(); Application.DoEvents();
+                        Check(checkButton.Enabled && downloadButton.Visible && downloadButton.Text=="下载安装包" &&
+                            status.Text.Contains("当前版本 0.4.6") && status.Text.Contains("最新版本 0.4.7"),"发现更新应显示两个版本和独立下载按钮");
+                        Check(form.StatusText==accountStatus && form.SearchBox.Text=="update" && Object.ReferenceEquals(selected,form.SelectedEntry) && fake.ListCount==reads,
+                            "更新检查或托盘往返改变了账号选择、搜索、操作状态或读取次数");
+                        form.Size=form.MinimumSize; form.PerformLayout(); Application.DoEvents();
+                        var currentLogin=(Label)form.Controls.Find("CurrentLoginLabel",true)[0];
+                        Check(status.Height>=status.GetPreferredSize(new Size(status.Width,0)).Height &&
+                            status.PointToScreen(Point.Empty).Y+status.Height<=downloadButton.PointToScreen(Point.Empty).Y &&
+                            downloadButton.PointToScreen(Point.Empty).Y+downloadButton.Height<=currentLogin.PointToScreen(Point.Empty).Y &&
+                            form.AccountList.Height>=form.AccountList.ItemHeight*2,"最小窗口应完整显示更新状态、下载按钮和账号列表");
+                        string artifact=Environment.GetEnvironmentVariable("CODEX_SWITCH_UI_ARTIFACT");
+                        if(!String.IsNullOrEmpty(artifact)) Capture(form,ArtifactPath(artifact,"-update"));
+                        browserUnavailable=true; downloadButton.PerformClick();
+                        Check(browserCount==1 && openedUrl==downloadUrl && downloadButton.Visible &&
+                            status.Text.Contains("无法打开浏览器") && !status.Text.Contains("synthetic-browser-error"),"浏览器启动失败应保留版本和重试入口，隐藏异常细节");
+                        browserUnavailable=false; downloadButton.PerformClick();
+                        Check(browserCount==2 && openedUrl==downloadUrl && !status.Text.Contains("无法打开浏览器"),"明确点击下载时应将校验的链接交给浏览器");
+
+                        checkButton.PerformClick();
+                        Check(!downloadButton.Visible,"再次检查应立即隐藏旧下载入口");
+                        PumpUntil(delegate { return checkButton.Enabled; });
+                        Check(!downloadButton.Visible && status.Text.Contains("已是最新版本") && status.Text.Contains("最新版本 0.4.6"),
+                            "无更新应显示结果和最新版本");
+                        checkButton.PerformClick(); PumpUntil(delegate { return checkButton.Enabled; });
+                        Check(!downloadButton.Visible && status.Text.Contains("当前版本 0.4.6") && status.Text.Contains("暂时无法连接更新服务"),"失败应显示净化错误并允许重试");
+                        checkButton.PerformClick(); PumpUntil(delegate { return checkButton.Enabled; });
+                        string unexpectedError="无法检查更新，请稍后重试。"+Environment.NewLine+
+                            "当前版本 "+ReleaseCheck.CurrentVersion+Environment.NewLine+"最新版本 未知";
+                        Check(!downloadButton.Visible && status.Text==unexpectedError,"意外异常应显示可重试的通用错误、保留当前版本并将最新版本显示为未知");
+                        checkButton.PerformClick(); PumpUntil(delegate { return checkButton.Enabled; });
+                        Check(checkCount==5 && downloadButton.Visible && browserCount==2,"失败后的重试应恢复下载入口且不得自动打开浏览器");
+                        checkButton.PerformClick(); PumpUntil(delegate { return checkButton.Enabled; });
+                        Check(!downloadButton.Visible && status.Text==unexpectedError,"空结果应隐藏旧下载入口、显示可重试的通用错误并保留当前版本");
+                        checkButton.PerformClick(); PumpUntil(delegate { return checkButton.Enabled; });
+                        Check(checkCount==7 && downloadButton.Visible && browserCount==2,"空结果后的重试应恢复下载入口且不得自动打开浏览器");
+                    }
+                    finally { release.Set(); }
+                }
+            }
+            using(var started=new ManualResetEvent(false))
+            using(var release=new ManualResetEvent(false))
+            {
+                Thread checkThread=null;
+                bool downloadRequested=false;
+                using(var form=new MainForm(new FakeService { Entries=new[]{Entry("update-close",true,true)} },
+                    delegate {
+                        checkThread=Thread.CurrentThread;
+                        started.Set();
+                        release.WaitOne(6000);
+                        return new ReleaseCheckResult(ReleaseCheckStatus.UpdateAvailable,"0.4.6","0.4.7",downloadUrl,null);
+                    },delegate { downloadRequested=true; }))
+                {
+                    form.Show(); Application.DoEvents();
+                    ((Button)form.Controls.Find("CheckUpdateButton",true)[0]).PerformClick();
+                    try
+                    {
+                        PumpUntil(delegate { return started.WaitOne(0); });
+                        form.Close();
+                        Check(form.IsDisposed && !form.TrayIcon.Visible,"检查网络时关闭窗口不应被阻拦");
+                    }
+                    finally { release.Set(); }
+                    Check(checkThread.Join(6000),"窗口关闭后，检查线程没有结束");
+                    Application.DoEvents();
+                    Check(!downloadRequested,"窗口关闭后的结果不得打开浏览器");
+                }
+            }
+        }
         private static void RunTrayTests()
         {
             var fake=new FakeService { Entries=new[]{Entry("tray-current",true,true),Entry("tray-target",false,true)} };
@@ -104,15 +319,11 @@ namespace CodexSwitch
                 form.WindowState=FormWindowState.Minimized; Application.DoEvents(); menu.Items[1].PerformClick(); Application.DoEvents();
                 Check(!form.IsDisposed && form.OperationBusy && form.Visible && !tray.Visible && form.StatusText.Contains("操作进行中"),"忙碌时托盘退出必须保留操作并显示等待说明");
                 fake.Release.Set(); PumpUntil(delegate { return !form.OperationBusy; });
-                fake.Release.Reset(); fake.ConfirmPhases=new[]{"Force"}; bool forceVisible=false;
-                form.ConfirmSwitch=delegate {
-                    forceVisible=form.Visible && !tray.Visible && form.WindowState==FormWindowState.Maximized;
-                    return false;
-                };
+                fake.Release.Reset(); fake.ConfirmPhases=new[]{"Close","Force"};
                 form.InvokeSelectedAccount(); PumpUntil(delegate { return fake.SwitchCount==2; });
                 form.WindowState=FormWindowState.Minimized; Application.DoEvents(); fake.Release.Set();
                 PumpUntil(delegate { return !form.OperationBusy; });
-                Check(forceVisible && !fake.LastApproved,"隐藏期间强制结束确认必须恢复原窗口并保留取消权限");
+                Check(fake.LastApproved && !form.Visible && tray.Visible,"托盘中的切换应完成 Close 和 Force，无需恢复窗口");
                 form.WindowState=FormWindowState.Minimized; Application.DoEvents(); menu.Items[1].PerformClick(); Application.DoEvents();
                 Check(form.IsDisposed && !tray.Visible && menu.IsDisposed,"托盘退出未关闭窗口并释放通知图标和菜单");
             }
@@ -130,6 +341,8 @@ namespace CodexSwitch
             {
                 Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
                 Control.CheckForIllegalCrossThreadCalls = true;
+                RunSwitchApprovalTests();
+                RunUpdateTests();
                 RunTrayTests();
                 string longName = new string('长', 96);
                 var current = Entry("alpha", true, true);
@@ -272,28 +485,14 @@ namespace CodexSwitch
                     Check(form.AccountList.Items.Count==2 && form.StatusText.Contains("失败"), "读取失败应保留列表并显示错误"); fake.FailList=false;
                     form.ConfirmDelete=delegate { return false; }; form.DeleteSelectedAccount(); Check(fake.DeleteCount==0,"取消删除调用了服务");
                     form.ConfirmDelete=delegate { return true; }; form.DeleteSelectedAccount(); Check(fake.DeletedSnapshot=="snapshot-beta","删除未使用展示快照身份");
-                    fake.DelaySwitch=true; fake.ConfirmBoth=true; fake.SwitchMessage="已取消切换。"+new string('状',180)+"状态尾部"; int uiThread=Thread.CurrentThread.ManagedThreadId; int confirmations=0;
-                    form.ConfirmSwitch=delegate(string phase,string target) { Check(Thread.CurrentThread.ManagedThreadId==uiThread,"确认未回UI线程"); Check(phase=="Force","点击切换后普通正常关闭不应二次弹窗"); confirmations++; return false; };
+                    fake.DelaySwitch=true; fake.ConfirmPhases=new[]{"Close","Force"}; fake.SwitchMessage="切换完成。"+new string('状',180)+"状态尾部";
                     form.InvokeSelectedAccount(); PumpUntil(delegate { return fake.SwitchCount==1; });
                     bool pumped=false; form.BeginInvoke((MethodInvoker)delegate { pumped=true; }); PumpUntil(delegate { return pumped; });
                     Check(form.OperationBusy,"等待查询期间未保持忙碌"); fake.Release.Set(); PumpUntil(delegate { return !form.OperationBusy; });
-                    Check(confirmations==1 && !fake.LastApproved && fake.SaveCount==0,"Force取消或保存边界错误");
+                    Check(fake.LastApproved && fake.SaveCount==0,"单次切换授权或保存边界错误");
                     Check(fake.SwitchedSnapshot=="snapshot-beta","切换未使用用户看到的存档快照身份");
                     Check(form.StatusText==fake.SwitchMessage && form.FullDetailsText.Contains(fake.SwitchMessage),"长操作状态必须完整保留在可键盘访问的全文入口");
-                    fake.DelaySwitch=false; fake.ConfirmBoth=false; fake.ConfirmPhases=new[]{"Close"};
-                    form.InvokeSelectedAccount(); PumpUntil(delegate { return !form.OperationBusy; });
-                    Check(fake.LastApproved && confirmations==1,"点击切换必须直接授权普通正常关闭");
-                    fake.ConfirmPhases=new[]{"Unexpected"};
-                    form.InvokeSelectedAccount(); PumpUntil(delegate { return !form.OperationBusy; });
-                    Check(!fake.LastApproved && confirmations==1,"未知阶段必须拒绝且不弹授权窗口");
-                    fake.ConfirmPhases=new[]{"Force","Force"};
-                    form.InvokeSelectedAccount(); PumpUntil(delegate { return !form.OperationBusy; });
-                    Check(!fake.LastApproved && confirmations==2,"同次异常最多只弹一次强制结束确认");
-                    form.ConfirmSwitch=delegate(string phase,string target) { confirmations++; return phase=="Force"; };
-                    fake.ConfirmPhases=new[]{"Close","Force"};
-                    form.InvokeSelectedAccount(); PumpUntil(delegate { return !form.OperationBusy; });
-                    Check(fake.LastApproved && confirmations==3,"异常后的强制结束必须允许用户单独明确同意");
-                    fake.ConfirmPhases=null;
+                    fake.DelaySwitch=false; fake.ConfirmPhases=null;
                     using(var save=new SaveDialog(fake))
                     {
                         save.Show(form); save.NameBox.Text="retry"; save.SaveButton.PerformClick(); Application.DoEvents();
@@ -301,8 +500,6 @@ namespace CodexSwitch
                         save.NameBox.Text="next"; Check(!save.NameInput.HasError,"修改名称未清理错误");
                         save.SaveButton.PerformClick(); Application.DoEvents(); Check(save.DialogResult==DialogResult.OK,"保存失败后不能重试");
                     }
-                    foreach(string phase in new[]{"Close","Force"}) using(var dialog=new ConfirmSwitchDialog(phase,longName))
-                    { Check(dialog.AcceptButton==dialog.CancelButton,"桌面确认必须默认取消"); Check(dialog.MessageText.Text.Contains(longName),"确认丢失完整目标"); Check(dialog.MessageText.Text.Contains(phase=="Force"?"未保存":"关闭"),"确认风险文案缺失"); }
                     using(var dialog=new ConfirmDeleteDialog(longName)) { Check(dialog.AcceptButton==dialog.CancelButton,"删除必须默认取消"); Check(dialog.MessageText.Text.Contains(longName),"删除确认丢失名称"); }
                     using(var save=new SaveDialog(fake,"fixture@example.invalid"))
                     {

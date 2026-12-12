@@ -55,7 +55,8 @@ try {
                 $search = $elements | Where-Object { $_.Current.ClassName -like 'WindowsForms10.EDIT.*' } | Select-Object -First 1
                 $list = $elements | Where-Object { $_.Current.ClassName -like 'WindowsForms10.LISTBOX.*' } | Select-Object -First 1
                 $switch = $elements | Where-Object { $_.Current.Name -eq '切换到此账号' -and $_.Current.ClassName -like 'WindowsForms10.BUTTON.*' } | Select-Object -First 1
-                if ($null -eq $search -or $null -eq $list -or $null -eq $switch) { $healthySince = $null; continue }
+                $updates = $elements | Where-Object { $_.Current.Name -eq '检查更新' -and $_.Current.ClassName -like 'WindowsForms10.BUTTON.*' } | Select-Object -First 1
+                if ($null -eq $search -or $null -eq $list -or $null -eq $switch -or $null -eq $updates) { $healthySince = $null; continue }
                 $details = @($elements | Where-Object { $_.Current.ClassName -like 'WindowsForms10.RichEdit*' })
                 $detailText = (@($details | ForEach-Object { Get-ControlText $_ }) -join ' ')
                 if ($scenario -eq 'empty' -and $detailText -notmatch '还没有已保存的账号') { throw 'Empty-account state was not rendered.' }

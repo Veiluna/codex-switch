@@ -13,6 +13,7 @@ try {
         $arguments += '/resource:' + (Join-Path $project $file) + ',CodexSwitch.' + $file
     }
     $arguments += @(Get-ChildItem -LiteralPath (Join-Path $project 'src') -Filter '*.cs' | ForEach-Object FullName)
+    $arguments += @(Get-ChildItem -LiteralPath (Join-Path $project 'src\Desktop') -Filter '*.cs' | ForEach-Object FullName)
     $arguments += Join-Path $PSScriptRoot 'NativeUiTests.cs'
     & $compiler $arguments
     if ($LASTEXITCODE -ne 0) { throw 'Native UI test compilation failed.' }

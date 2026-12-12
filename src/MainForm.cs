@@ -221,6 +221,27 @@ namespace CodexSwitch
     }
     internal sealed class MainForm : Form
     {
+        private sealed class SwitchApproval
+        {
+            private readonly object sync=new object();
+            private readonly string target;
+            private string nextPhase="Close";
+
+            internal SwitchApproval(string target) { this.target=target; }
+
+            internal bool Approve(string phase,string account)
+            {
+                lock(sync)
+                {
+                    bool approved=nextPhase!=null && phase==nextPhase && account==target;
+                    nextPhase=approved && phase=="Close" ? "Force" : null;
+                    return approved;
+                }
+            }
+
+            internal void Revoke() { lock(sync) nextPhase=null; }
+        }
+
         private readonly IDesktopAccounts service;
         private readonly Button switchButton, saveButton, deleteButton;
         private readonly DetailPreview basicDetails;
@@ -234,6 +255,7 @@ namespace CodexSwitch
         private bool restoringFromTray, resourcesDisposed;
         private CatalogEntry[] entries=new CatalogEntry[0];
         private bool loading, busy, closing, readFailed, currentReadFailed;
+        private SwitchApproval activeSwitchApproval;
         private string pendingWorkspaceUser,pendingWorkspaceAccount;
         private DateTimeOffset reminderNow=DateTimeOffset.UtcNow;
         internal readonly TextBox SearchBox;
@@ -242,7 +264,6 @@ namespace CodexSwitch
         internal readonly ListBox AccountList;
         internal readonly DetailPreview DetailName, QuotaText;
         internal Func<string,bool> ConfirmDelete;
-        internal Func<string,string,bool> ConfirmSwitch;
         internal bool OperationBusy { get { return busy; } }
         internal string StatusText { get { return statusLabel.Text; } }
         internal string CountText { get { return countLabel.Text; } }
@@ -255,7 +276,8 @@ namespace CodexSwitch
             for(int i=0;i<AccountList.Items.Count;i++) if(EntryAt(i).Name==name) { AccountList.SelectedIndex=i; return; }
         }
         internal MainForm(string root) : this(new DesktopAccounts(root)) { }
-        internal MainForm(IDesktopAccounts service)
+        internal MainForm(IDesktopAccounts service) : this(service, ReleaseCheck.Check, UpdatePanel.OpenBrowser) { }
+        internal MainForm(IDesktopAccounts service, Func<ReleaseCheckResult> checkUpdates, Action<string> openBrowser)
         {
             this.service=service;
             Name="CodexSwitchWindow"; Text="Codex 账号切换"; ShowIcon=true; StartPosition=FormStartPosition.CenterScreen;
@@ -267,9 +289,10 @@ namespace CodexSwitch
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,280)); layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent,100)); Controls.Add(layout);
             var sidebar=new TableLayoutPanel { Dock=DockStyle.Fill, ColumnCount=1, RowCount=8, BackColor=NativeStyle.Sidebar, Padding=new Padding(22,26,22,22), Margin=Padding.Empty };
-            foreach(int height in new[]{48,36,26,46,42}) sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute,height));
+            sidebar.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            foreach(int height in new[]{36,26,46,42}) sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute,height));
             sidebar.RowStyles.Add(new RowStyle(SizeType.Percent,100)); sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute,14)); sidebar.RowStyles.Add(new RowStyle(SizeType.Absolute,44));
-            sidebar.Controls.Add(NativeStyle.Label("Codex Switch",15,true),0,0);
+            sidebar.Controls.Add(new UpdatePanel(checkUpdates,openBrowser),0,0);
             currentLabel=NativeStyle.Label("",10,true); currentLabel.Name="CurrentLoginLabel"; currentLabel.AutoEllipsis=true;
             sidebar.Controls.Add(currentLabel,0,1); sidebar.Controls.Add(NativeStyle.Label("搜索账号",9,false),0,2);
             SearchBox=new TextBox { Name="SearchBox", AccessibleName="搜索账号名称或邮箱", TabIndex=0 };
@@ -283,9 +306,10 @@ namespace CodexSwitch
             AccountList.DrawItem+=DrawAccount; sidebar.Controls.Add(AccountList,0,5);
             saveButton=NativeStyle.Button("SaveButton","保存当前登录",false); saveButton.Dock=DockStyle.Fill; saveButton.Margin=Padding.Empty; sidebar.Controls.Add(saveButton,0,7);
             layout.Controls.Add(sidebar,0,0);
-            var detail=new TableLayoutPanel { Dock=DockStyle.Fill, ColumnCount=1, RowCount=10, Margin=Padding.Empty, Padding=new Padding(30,24,30,16) };
+            var detail=new TableLayoutPanel { Dock=DockStyle.Fill, ColumnCount=1, RowCount=11, Margin=Padding.Empty, Padding=new Padding(30,24,30,16) };
             foreach(int height in new[]{48,30,20,64,128,30}) detail.RowStyles.Add(new RowStyle(SizeType.Absolute,height));
-            detail.RowStyles.Add(new RowStyle(SizeType.Percent,100)); detail.RowStyles.Add(new RowStyle(SizeType.Absolute,30)); detail.RowStyles.Add(new RowStyle(SizeType.Absolute,46)); detail.RowStyles.Add(new RowStyle(SizeType.Absolute,60));
+            detail.RowStyles.Add(new RowStyle(SizeType.Percent,100));
+            foreach(int height in new[]{30,24,46,60}) detail.RowStyles.Add(new RowStyle(SizeType.Absolute,height));
             detail.Controls.Add(DetailLabel.Create("切换账号",23,true),0,0); detail.Controls.Add(DetailLabel.Create("浏览账号后，明确点击切换或在列表按 Enter。",10,false),0,1);
             detail.Controls.Add(DetailLabel.Create("正在查看",9,false),0,2);
             DetailName=new DetailPreview("DetailNameLabel"); DetailName.AccessibleName="正在查看的账号名称，可查看完整详情"; DetailName.Font=new Font("Microsoft YaHei UI",18,FontStyle.Bold); DetailName.ForeColor=NativeStyle.Ink; detail.Controls.Add(DetailName,0,3);
@@ -296,16 +320,20 @@ namespace CodexSwitch
                 AutoSize=true, UseCompatibleTextRendering=true, Margin=Padding.Empty, TabStop=true, TabIndex=6, LinkColor=NativeStyle.Primary, ActiveLinkColor=NativeStyle.Primary };
             complete.LinkClicked+=delegate { using(var dialog=new FullDetailsDialog(FullDetailsText)) dialog.ShowDialog(this); };
             detail.Controls.Add(complete,0,7);
+            var switchRisk=DetailLabel.Create("切换时先尝试正常退出 Codex。退出超时会自动强制结束，可能中断任务或丢失未保存的内容。",9,false);
+            switchRisk.Name="SwitchRiskLabel"; detail.Controls.Add(switchRisk,0,8);
             var actions=new FlowLayoutPanel { Dock=DockStyle.Fill, Margin=new Padding(1,0,0,0), WrapContents=false };
             switchButton=NativeStyle.Button("SwitchButton","切换到此账号",true); switchButton.Width=180;
+            switchButton.AccessibleDescription=switchRisk.Text;
+            AccountList.AccessibleDescription="按 Enter 切换到所选账号。"+switchRisk.Text;
             deleteButton=NativeStyle.Button("DeleteButton","删除账号",false); deleteButton.Width=112;
-            actions.Controls.Add(switchButton); actions.Controls.Add(deleteButton); detail.Controls.Add(actions,0,8);
-            statusLabel=DetailLabel.Create("",10,false); statusLabel.Name="StatusLabel"; statusLabel.AccessibleName="操作状态"; statusLabel.Padding=new Padding(0,6,0,6); statusLabel.AutoEllipsis=true; detail.Controls.Add(statusLabel,0,9); layout.Controls.Add(detail,1,0);
+            actions.Controls.Add(switchButton); actions.Controls.Add(deleteButton); detail.Controls.Add(actions,0,9);
+            statusLabel=DetailLabel.Create("",10,false); statusLabel.Name="StatusLabel"; statusLabel.AccessibleName="操作状态"; statusLabel.Padding=new Padding(0,6,0,6); statusLabel.AutoEllipsis=true; detail.Controls.Add(statusLabel,0,10); layout.Controls.Add(detail,1,0);
             bool compactDetails=false;
             Resize+=delegate {
                 bool compact=ClientSize.Height<660; if(compact==compactDetails) return; compactDetails=compact;
                 detail.SuspendLayout();
-                int[] heights=compact?new[]{0,0,0,64,128,26,0,24,44,46}:new[]{48,30,20,64,128,30,0,30,46,60};
+                int[] heights=compact?new[]{0,0,0,64,128,26,0,24,24,44,46}:new[]{48,30,20,64,128,30,0,30,24,46,60};
                 for(int row=0;row<heights.Length;row++) if(row!=6) detail.RowStyles[row].Height=heights[row];
                 detail.GetControlFromPosition(0,0).Visible=detail.GetControlFromPosition(0,1).Visible=detail.GetControlFromPosition(0,2).Visible=!compact;
                 detail.Padding=compact?new Padding(30,18,30,12):new Padding(30,24,30,16);
@@ -320,7 +348,6 @@ namespace CodexSwitch
             };
             switchButton.Click+=delegate { InvokeSelectedAccount(); }; saveButton.Click+=delegate { SaveCurrentAccount(); }; deleteButton.Click+=delegate { DeleteSelectedAccount(); };
             ConfirmDelete=delegate(string target) { using(var dialog=new ConfirmDeleteDialog(target)) return dialog.ShowDialog(this)==DialogResult.OK; };
-            ConfirmSwitch=delegate(string phase,string target) { using(var dialog=new ConfirmSwitchDialog(phase,target)) return dialog.ShowDialog(this)==DialogResult.OK; };
             reminderTimer.Interval=1000; reminderTimer.Tick+=delegate { UpdateReminders(DateTimeOffset.UtcNow); }; reminderTimer.Start();
             Activated+=delegate { UpdateReminders(DateTimeOffset.UtcNow); RefreshPendingWorkspace(); };
             Shown+=delegate { AccountList.Focus(); };
@@ -505,30 +532,32 @@ namespace CodexSwitch
         private void SetBusy(bool value) { busy=value; UpdateActions(); }
         internal void InvokeSelectedAccount()
         {
-            var selected=SelectedEntry; if(busy || selected==null || !selected.IsSaved || selected.IsCurrent || !IsHandleCreated) return;
+            var selected=SelectedEntry; if(busy || closing || selected==null || !selected.IsSaved || selected.IsCurrent || !IsHandleCreated) return;
+            string target=selected.Name,snapshot=selected.SnapshotId;
+            if(String.IsNullOrEmpty(snapshot)) { SetStatus("请刷新账号列表后重新选择。"); return; }
             pendingWorkspaceUser=pendingWorkspaceAccount=null;
-            string target=selected.Name,snapshot=selected.SnapshotId; SetBusy(true); SetStatus("正在切换并保存离开时快照，请稍候…");
+            var approval=new SwitchApproval(target); activeSwitchApproval=approval;
+            Control startingFocus=ActiveControl;
+            SetBusy(true); SetStatus("正在切换并保存离开时快照，请稍候…");
+            Control busyFocus=ActiveControl;
             var worker=new Thread(delegate()
             {
-                OperationResult result; bool forcePrompted=false;
-                try
-                {
-                    result=service.Switch(target,snapshot,delegate(string phase,string account)
-                    {
-                        if(closing || IsDisposed || !IsHandleCreated) return false;
-                        if(account!=target) return false;
-                        if(phase=="Close") return true;
-                        if(phase!="Force" || forcePrompted) return false;
-                        forcePrompted=true;
-                        return (bool)Invoke(new Func<bool>(delegate { RestoreFromTray(); return ConfirmSwitch("Force",account); }));
-                    });
-                }
+                OperationResult result;
+                try { result=service.Switch(target,snapshot,approval.Approve); }
                 catch { result=new OperationResult(false,"Unavailable","切换未完成，请检查本机账号目录和桌面端状态后重试。"); }
+                finally { approval.Revoke(); }
                 try
                 {
-                    if(closing || IsDisposed || !IsHandleCreated) return;
                     BeginInvoke((MethodInvoker)delegate {
+                        if(closing || IsDisposed) return;
+                        activeSwitchApproval=null;
+                        bool restoreFocus=Visible && ActiveControl==busyFocus && (startingFocus==AccountList || startingFocus==switchButton);
                         SetBusy(false); RefreshAccounts(target); SetResultStatus(result.Message);
+                        if(restoreFocus)
+                        {
+                            if(startingFocus.CanSelect) startingFocus.Select();
+                            else AccountList.Select();
+                        }
                         if(result.Code=="WorkspaceSelectionRequired" && IsKnownIdentity(result.TargetUserId) && IsKnownIdentity(result.TargetAccountId))
                         {
                             pendingWorkspaceUser=result.TargetUserId; pendingWorkspaceAccount=result.TargetAccountId;
@@ -567,11 +596,17 @@ namespace CodexSwitch
             catch { SetStatus("删除未完成，存档可能已改变或目录不可写。请刷新列表后重试。"); }
             finally { SetBusy(false); }
         }
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            if(activeSwitchApproval!=null) activeSwitchApproval.Revoke();
+            base.OnHandleDestroyed(e);
+        }
         protected override void Dispose(bool disposing)
         {
             if(disposing && !resourcesDisposed)
             {
                 resourcesDisposed=true; closing=true;
+                if(activeSwitchApproval!=null) activeSwitchApproval.Revoke();
                 reminderTimer.Stop(); reminderTimer.Dispose(); toolTip.Dispose();
                 TrayIcon.Visible=false; TrayIcon.Dispose(); trayMenu.Dispose(); applicationIcon.Dispose();
                 service.Dispose();
@@ -629,12 +664,6 @@ namespace CodexSwitch
     {
         internal ConfirmDeleteDialog(string name) : base("删除这个已保存的账号？","目标账号为“"+name+"”。"+Environment.NewLine+"此操作删除已保存的本地存档，不会退出当前登录。")
         { Name="DeleteAccountDialog"; AddApproval("DeleteConfirm","删除账号"); }
-    }
-    internal sealed class ConfirmSwitchDialog : NoticeDialog
-    {
-        internal ConfirmSwitchDialog(string phase,string target) : base(phase=="Force"?"强制结束桌面端？":"关闭桌面端后切换？",
-            "目标账号为“"+target+"”。"+Environment.NewLine+(phase=="Force"?"桌面端仍未退出。强制结束可能丢失未保存的内容，请先确认工作已保存。选择取消将停止本次切换。":"需要先关闭正在运行的 Codex 桌面端。请先保存工作，关闭后才能继续切换。选择取消将停止本次切换。"))
-        { Name=phase=="Force"?"ForceDesktopDialog":"CloseDesktopDialog"; AddApproval("Approve"+phase,phase=="Force"?"强制结束并继续":"关闭并继续"); }
     }
     internal sealed class SaveDialog : Form
     {

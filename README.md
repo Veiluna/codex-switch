@@ -2,11 +2,11 @@
 
 在 Windows 上用桌面窗口或 cmd 管理本机 Codex 账号。当前登录始终置顶，选择另一行可以先核对邮箱、账号 ID、套餐和额度快照，再决定是否切换。
 
-![账号详情示例，右侧按周、5 小时的顺序显示额度和重置倒计时](docs/design/v044-details.png)
+![账号详情示例，侧栏提供检查更新入口，右侧显示额度和重置倒计时](docs/design/v046-details.png)
 
 ## 下载与安装
 
-从 [GitHub 最新发布页](https://github.com/Veiluna/codex-switch/releases/latest) 下载 Windows x64 安装程序。v0.4.5 的文件名为 `CodexSwitch-Setup-0.4.5-x64.exe`。
+从 [GitHub 最新发布页](https://github.com/Veiluna/codex-switch/releases/latest) 下载 Windows x64 安装程序。v0.4.6 的文件名为 `CodexSwitch-Setup-0.4.6-x64.exe`。
 
 双击安装器，点击“安装位置”旁的“浏览…”选择文件夹，也可直接输入本地绝对路径。程序会安装在框中显示的目录。已有安装改选目录时，界面会提示迁移，点击“安装”后才生效。
 
@@ -14,12 +14,16 @@
 
 安装到当前 Windows 用户，使用系统 .NET Framework 4.8 和 Windows PowerShell 5.1。分发文件未签名。安装、升级和卸载均保留本机账号目录，默认路径为 `%USERPROFILE%\.codex`，也可以通过 `CODEX_HOME` 指定。
 
+### 检查更新
+
+点击桌面端左上角的 **检查更新**，比较当前版本与 `Veiluna/codex-switch` 在 GitHub 上的最新正式版。发现新版后，点击 **下载安装包**，由默认浏览器下载对应的 Windows x64 安装器。退出 Codex Switch 后运行安装器即可升级。检查更新只访问公开发布信息，账号和登录凭据留在本机。
+
 ### 命令行安装
 
 在下载目录的 cmd 中只安装 CLI 并等待安装完成：
 
 ```cmd
-start "" /wait ".\CodexSwitch-Setup-0.4.5-x64.exe" install --quiet --components cli
+start "" /wait ".\CodexSwitch-Setup-0.4.6-x64.exe" install --quiet --components cli
 echo %ERRORLEVEL%
 ```
 
@@ -39,7 +43,7 @@ echo %ERRORLEVEL%
 
 ## 切换与额度
 
-**切换不同账号。** 在图形界面点击切换后，工具直接请求正在运行的 Codex 正常退出。只有退出超时、需要强制结束进程时才询问一次。退出后工具保存原账号最后写入的凭据和额度，再切换并尝试重开客户端。客户端原本已关闭时，直接切换本地登录。
+**切换不同账号。** 先保存正在进行的工作。点击 **切换到此账号** 或在列表按 Enter，工具会请求 Codex 正常退出。等候 5 秒仍未退出时，工具会自动强制结束本次识别的原客户端，可能中断任务。确认进程退出后，工具保存原账号最后写入的凭据和额度，切换登录并尝试重开客户端。客户端原本已关闭时，直接切换本地登录。无法确认退出时会停止切换。
 
 **同一账号切换个人空间和工作空间。** 如果客户端正在运行且可以核实两个空间属于同一用户，工具保存离开前的快照，保持 Codex 打开。按提示在 Codex 的账号菜单中选择目标空间，回到切换器后会自动核对当前身份，也可以点击刷新。只有读到目标用户和空间才显示切换成功。
 
@@ -62,6 +66,25 @@ codex-switch delete "旧账号"
 ```
 
 直接在终端运行可用方向键与 Enter 选择，Esc 退出。输出重定向时显示名单。账号名也可作为快捷切换命令。无人值守脚本用 `--allow-close` 授权正常退出，确实接受强制结束时另加 `--force-close`。脚本删除需加 `--yes`。退出码 0 表示成功，1 表示操作未完成（包括需要到 Codex 选择工作空间），2 表示参数错误。手动选好工作空间后可运行 `codex-switch current` 核对。使用 `--root "绝对目录"` 可指定独立目录，完整选项见 `codex-switch --help`。
+
+## 项目架构
+
+桌面端和 CLI 共用 C# 账号服务。两种入口分别决定如何授权退出，账号服务统一处理目标存档核对、文件锁、离开时保存和额度快照。
+
+```mermaid
+flowchart LR
+    UI["WinForms 桌面端"] --> Service["AccountService"]
+    CLI["命令行"] --> Service
+    Service --> Store["AccountStore · 本地存档"]
+    Service --> Quota["QuotaReader · 额度快照"]
+    Service --> Bridge["LegacyOperations"]
+    Bridge --> Desktop["Desktop.ps1 · 退出和重启"]
+    Desktop --> Auth["AccountSwitch.ps1 · 登录文件切换"]
+    UI --> Update["ReleaseCheck · 版本和附件核对"]
+    Update --> GitHub["GitHub Releases"]
+```
+
+桌面端将所选账号和存档摘要绑定到本次操作。进程管理脚本在结束客户端前复核进程标识、启动时间、会话、程序路径和包身份。更新查询独立于账号服务，只在用户点击时发起。
 
 ## 从源码构建
 
